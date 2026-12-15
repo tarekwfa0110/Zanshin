@@ -6,49 +6,49 @@ import FormModal from "./FormModal";
 
 export default function AllActivities() {
   const [activities, setActivities] = useState<Activity[]>([]);
-  const [isLoading, setIsLoading] = useState(false);
-
+  const [isLoading, setIsLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
-  const [editingActivity, setEditingActivity] = useState<Activity | undefined>(
-    undefined,
-  );
+  const [editingActivity, setEditingActivity] = useState<Activity | undefined>();
 
   useEffect(() => {
-    setIsLoading(true);
     invoke<Activity[]>("get_activities")
       .then(setActivities)
-      .catch(console.error)
+      .catch((error: unknown) => setLoadError(String(error)))
       .finally(() => setIsLoading(false));
   }, []);
 
-  const updateActivity = (id: number, activity: Activity) => {
-    return invoke("update_activity", { id, activity })
-      .then(() =>
-        setActivities((current) =>
-          current.map((a) => (a.id === id ? activity : a)),
-        ),
-      )
-      .catch(console.error);
+  const updateActivity = async (id: number, activity: Activity) => {
+    const updated = await invoke<Activity>("update_activity", { id, activity });
+    setActivities((current) =>
+      current.map((existing) => (existing.id === id ? updated : existing)),
+    );
   };
-  const deleteActivity = (id: number) => {
-    invoke("delete_activity", { id })
-      .then(() =>
-        setActivities((current) => current.filter((a) => a.id !== id)),
-      )
-      .catch(console.error);
+
+  const deleteActivity = async (id: number) => {
+    setActionError(null);
+    try {
+      await invoke("delete_activity", { id });
+      setActivities((current) => current.filter((activity) => activity.id !== id));
+    } catch (error) {
+      setActionError(String(error));
+    }
   };
+
   const handleEditActivity = async (data: Omit<Activity, "id">) => {
     if (!editingActivity) return;
+
     const activity: Activity = { id: editingActivity.id, ...data };
     setIsSubmitting(true);
+    setActionError(null);
     try {
       await updateActivity(editingActivity.id, activity);
       setEditingActivity(undefined);
     } catch (error) {
-      console.error(error);
+      setActionError(String(error));
     } finally {
       setIsSubmitting(false);
-
     }
   };
 
@@ -63,8 +63,7 @@ export default function AllActivities() {
             All Activities
           </h1>
           <p className="mt-2 text-sm text-slate-600 dark:text-slate-300">
-            {activities.length}{" "}
-            {activities.length === 1 ? "activity" : "activities"} registered
+            {activities.length} {activities.length === 1 ? "activity" : "activities"} registered
           </p>
         </div>
 
@@ -76,7 +75,20 @@ export default function AllActivities() {
         </Link>
       </div>
 
-      {isLoading ? null : activities.length === 0 ? (
+      {loadError && (
+        <p role="alert" className="mb-4 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">
+          Couldn't load activities: {loadError}
+        </p>
+      )}
+      {actionError && !editingActivity && (
+        <p role="alert" className="mb-4 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">
+          {actionError}
+        </p>
+      )}
+
+      {isLoading ? (
+        <p className="text-sm text-slate-500">Loading activities...</p>
+      ) : activities.length === 0 ? (
         <div className="rounded-2xl border border-dashed border-slate-300 bg-white/80 px-6 py-12 text-center shadow-sm dark:border-slate-700 dark:bg-slate-900/60">
           <h2 className="text-lg font-semibold text-slate-900 dark:text-slate-100">
             No activities yet
@@ -101,7 +113,6 @@ export default function AllActivities() {
                     Typical time: {activity.typical_time}
                   </p>
                 </div>
-
                 <span className="rounded-full bg-blue-50 px-3 py-1 text-xs font-semibold text-blue-700 dark:bg-blue-500/15 dark:text-blue-300">
                   {activity.duration_minutes} min
                 </span>
@@ -115,17 +126,12 @@ export default function AllActivities() {
                   <div className="flex flex-wrap gap-2">
                     {activity.allowed_apps.length > 0 ? (
                       activity.allowed_apps.map((app) => (
-                        <span
-                          key={app}
-                          className="rounded-full bg-slate-100 px-3 py-1 text-xs font-medium text-slate-700 dark:bg-slate-800 dark:text-slate-200"
-                        >
+                        <span key={app} className="rounded-full bg-slate-100 px-3 py-1 text-xs font-medium text-slate-700 dark:bg-slate-800 dark:text-slate-200">
                           {app}
                         </span>
                       ))
                     ) : (
-                      <span className="text-sm text-slate-500 dark:text-slate-400">
-                        None
-                      </span>
+                      <span className="text-sm text-slate-500 dark:text-slate-400">None</span>
                     )}
                   </div>
                 </div>
@@ -137,30 +143,30 @@ export default function AllActivities() {
                   <div className="flex flex-wrap gap-2">
                     {activity.allowed_websites.length > 0 ? (
                       activity.allowed_websites.map((website) => (
-                        <span
-                          key={website}
-                          className="rounded-full bg-slate-100 px-3 py-1 text-xs font-medium text-slate-700 dark:bg-slate-800 dark:text-slate-200"
-                        >
+                        <span key={website} className="rounded-full bg-slate-100 px-3 py-1 text-xs font-medium text-slate-700 dark:bg-slate-800 dark:text-slate-200">
                           {website}
                         </span>
                       ))
                     ) : (
-                      <span className="text-sm text-slate-500 dark:text-slate-400">
-                        None
-                      </span>
+                      <span className="text-sm text-slate-500 dark:text-slate-400">None</span>
                     )}
                   </div>
 
                   <div className="mt-4 flex gap-2">
                     <button
-                      onClick={() => setEditingActivity(activity)}
+                      type="button"
+                      onClick={() => {
+                        setActionError(null);
+                        setEditingActivity(activity);
+                      }}
                       className="text-sm font-medium text-slate-500 transition hover:text-blue-600 dark:text-slate-400 dark:hover:text-blue-400"
                     >
                       Edit
                     </button>
                     <span className="text-slate-300 dark:text-slate-600">·</span>
                     <button
-                      onClick={() => deleteActivity(activity.id)}
+                      type="button"
+                      onClick={() => void deleteActivity(activity.id)}
                       className="text-sm font-medium text-slate-500 transition hover:text-red-600 dark:text-slate-400 dark:hover:text-red-400"
                     >
                       Delete
@@ -172,12 +178,14 @@ export default function AllActivities() {
           ))}
         </section>
       )}
+
       {editingActivity && (
         <FormModal
           isSubmitting={isSubmitting}
           onSubmit={handleEditActivity}
           defaultValues={editingActivity}
           onClose={() => setEditingActivity(undefined)}
+          error={actionError}
         />
       )}
     </main>

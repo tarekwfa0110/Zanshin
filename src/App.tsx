@@ -40,6 +40,8 @@ function scoreActivity(activity: Activity) {
 
 function App() {
   const [activities, setActivities] = useState<Activity[]>([]);
+  const [isLoading, setIsLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
@@ -47,7 +49,8 @@ function App() {
   useEffect(() => {
     invoke<Activity[]>("get_activities")
       .then(setActivities)
-      .catch(console.error);
+      .catch((error: unknown) => setLoadError(String(error)))
+      .finally(() => setIsLoading(false));
   }, []);
 
   const featuredActivities = useMemo(
@@ -59,37 +62,40 @@ function App() {
   );
 
   const handleAddNewActivity = async (data: Omit<Activity, "id">) => {
-      const nextId =
-        activities.reduce((maxId, activity) => Math.max(maxId, activity.id), 0) + 1;
-  
-      const activity: Activity = { id: nextId, ...data };
-  
-      try {
-        setIsSubmitting(true);
-        setSubmitError(null);
-        await invoke("add_activity", { activity });
-        const updated = await invoke<Activity[]>("get_activities");
-        setActivities(updated);
-        setIsModalOpen(false);
-      } catch (err) {
-        setSubmitError(err instanceof Error ? err.message : String(err));
-      } finally {
-        setIsSubmitting(false);
-      }
+    try {
+      setIsSubmitting(true);
+      setSubmitError(null);
+      const created = await invoke<Activity>("add_activity", { activity: data });
+      setActivities((current) => [...current, created]);
+      setIsModalOpen(false);
+    } catch (error) {
+      setSubmitError(String(error));
+    } finally {
+      setIsSubmitting(false);
+    }
   };
 
   return (
     <main className="mx-auto flex min-h-screen max-w-5xl flex-col justify-center px-4 py-10 sm:px-6 lg:px-8">
-      <div className="grid gap-4 md:grid-cols-3">
-        {featuredActivities.map((activity) => (
-          <div
-            key={activity.id}
-            className="flex min-h-32 items-center justify-center rounded-2xl border border-slate-200 bg-white p-6 text-center text-xl font-semibold text-slate-900 shadow-sm dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
-          >
-            {activity.name}
-          </div>
-        ))}
-      </div>
+      {loadError && (
+        <p role="alert" className="mb-4 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">
+          Couldn't load activities: {loadError}
+        </p>
+      )}
+      {isLoading ? (
+        <p className="text-center text-sm text-slate-500">Loading activities...</p>
+      ) : (
+        <div className="grid gap-4 md:grid-cols-3">
+          {featuredActivities.map((activity) => (
+            <div
+              key={activity.id}
+              className="flex min-h-32 items-center justify-center rounded-2xl border border-slate-200 bg-white p-6 text-center text-xl font-semibold text-slate-900 shadow-sm dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+            >
+              {activity.name}
+            </div>
+          ))}
+        </div>
+      )}
 
       <div className="mt-8 flex flex-col gap-3 sm:flex-row sm:justify-center">
         <Link
@@ -110,16 +116,14 @@ function App() {
         </button>
       </div>
 
-
-        {isModalOpen && (
-          <FormModal
-            onSubmit={handleAddNewActivity}
-            isSubmitting={isSubmitting}
-            onClose={() => setIsModalOpen(false)}
-            error={submitError}
-          />
-        )}
-
+      {isModalOpen && (
+        <FormModal
+          onSubmit={handleAddNewActivity}
+          isSubmitting={isSubmitting}
+          onClose={() => setIsModalOpen(false)}
+          error={submitError}
+        />
+      )}
     </main>
   );
 }
