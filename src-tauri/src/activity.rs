@@ -76,7 +76,10 @@ fn normalize_entries(entries: &mut Vec<String>) {
         if entry.is_empty() {
             continue;
         }
-        if !normalized.iter().any(|existing: &String| existing.eq_ignore_ascii_case(&entry)) {
+        if !normalized
+            .iter()
+            .any(|existing: &String| existing.eq_ignore_ascii_case(&entry))
+        {
             normalized.push(entry);
         }
     }

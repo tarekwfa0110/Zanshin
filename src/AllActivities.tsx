@@ -184,7 +184,10 @@ export default function AllActivities() {
           isSubmitting={isSubmitting}
           onSubmit={handleEditActivity}
           defaultValues={editingActivity}
-          onClose={() => setEditingActivity(undefined)}
+          onClose={() => {
+            setActionError(null);
+            setEditingActivity(undefined);
+          }}
           error={actionError}
         />
       )}
