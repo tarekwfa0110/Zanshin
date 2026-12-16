@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import type { Activity } from "./Activity";
 import FormModal from "./FormModal";
@@ -11,6 +11,7 @@ export default function AllActivities() {
   const [actionError, setActionError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [editingActivity, setEditingActivity] = useState<Activity | undefined>();
+  const editRequestRef = useRef(0);
 
   useEffect(() => {
     invoke<Activity[]>("get_activities")
@@ -39,17 +40,31 @@ export default function AllActivities() {
   const handleEditActivity = async (data: Omit<Activity, "id">) => {
     if (!editingActivity) return;
 
+    const requestId = ++editRequestRef.current;
     const activity: Activity = { id: editingActivity.id, ...data };
     setIsSubmitting(true);
     setActionError(null);
     try {
-      await updateActivity(editingActivity.id, activity);
-      setEditingActivity(undefined);
+      await updateActivity(activity.id, activity);
+      if (editRequestRef.current === requestId) {
+        setEditingActivity(undefined);
+      }
     } catch (error) {
-      setActionError(String(error));
+      if (editRequestRef.current === requestId) {
+        setActionError(String(error));
+      }
     } finally {
-      setIsSubmitting(false);
+      if (editRequestRef.current === requestId) {
+        setIsSubmitting(false);
+      }
     }
+  };
+
+  const closeEditor = () => {
+    editRequestRef.current += 1;
+    setActionError(null);
+    setIsSubmitting(false);
+    setEditingActivity(undefined);
   };
 
   return (
@@ -156,7 +171,9 @@ export default function AllActivities() {
                     <button
                       type="button"
                       onClick={() => {
+                        editRequestRef.current += 1;
                         setActionError(null);
+                        setIsSubmitting(false);
                         setEditingActivity(activity);
                       }}
                       className="text-sm font-medium text-slate-500 transition hover:text-blue-600 dark:text-slate-400 dark:hover:text-blue-400"
@@ -184,10 +201,7 @@ export default function AllActivities() {
           isSubmitting={isSubmitting}
           onSubmit={handleEditActivity}
           defaultValues={editingActivity}
-          onClose={() => {
-            setActionError(null);
-            setEditingActivity(undefined);
-          }}
+          onClose={closeEditor}
           error={actionError}
         />
       )}
