@@ -121,7 +121,7 @@ pub fn enforce_allowed_apps(allowed_apps: &[String], pending: &mut HashMap<u32, 
     pending.retain(|pid, _| current_ids.contains(pid));
 
     for process in processes {
-        if let std::collections::hash_map::Entry::Vacant(entry) = pending.entry(process.id) {
+        if !pending.contains_key(&process.id) {
             let close_script = format!(
                 "try {{ $p = Get-Process -Id {}; if ($p.MainWindowHandle -ne 0) {{ [void]$p.CloseMainWindow() }} }} catch {{ }}",
                 process.id
@@ -129,7 +129,7 @@ pub fn enforce_allowed_apps(allowed_apps: &[String], pending: &mut HashMap<u32, 
             let _ = Command::new("powershell.exe")
                 .args(["-NoProfile", "-NonInteractive", "-Command", &close_script])
                 .output();
-            entry.insert(Instant::now());
+            pending.insert(process.id, Instant::now());
         } else if pending
             .get(&process.id)
             .is_some_and(|requested_at| requested_at.elapsed() >= Duration::from_secs(30))
