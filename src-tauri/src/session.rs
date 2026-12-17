@@ -35,11 +35,7 @@ pub fn write_active_session(path: &Path, session: Option<&ActiveSession>) -> Res
 
     let bytes = serde_json::to_vec_pretty(session)
         .map_err(|error| format!("Failed to serialize active session: {error}"))?;
-    let temporary = path.with_extension("json.tmp");
-    fs::write(&temporary, bytes)
-        .map_err(|error| format!("Failed to write active session: {error}"))?;
-    fs::rename(&temporary, path)
-        .map_err(|error| format!("Failed to persist active session: {error}"))
+    crate::write_atomically(path, &bytes)
 }
 
 fn base64_encode(bytes: &[u8]) -> String {
@@ -51,8 +47,16 @@ fn base64_encode(bytes: &[u8]) -> String {
         let c = chunk.get(2).copied().unwrap_or(0) as usize;
         output.push(TABLE[a >> 2] as char);
         output.push(TABLE[((a & 0x03) << 4) | (b >> 4)] as char);
-        output.push(if chunk.len() > 1 { TABLE[((b & 0x0f) << 2) | (c >> 6)] as char } else { '=' });
-        output.push(if chunk.len() > 2 { TABLE[c & 0x3f] as char } else { '=' });
+        output.push(if chunk.len() > 1 {
+            TABLE[((b & 0x0f) << 2) | (c >> 6)] as char
+        } else {
+            '='
+        });
+        output.push(if chunk.len() > 2 {
+            TABLE[c & 0x3f] as char
+        } else {
+            '='
+        });
     }
     output
 }
@@ -66,7 +70,11 @@ pub fn unix_now() -> u64 {
 
 #[cfg(windows)]
 pub fn enforce_allowed_apps(allowed_apps: &[String], pending: &mut HashMap<u32, Instant>) {
-    use std::process::Command;
+    use std::{collections::hash_map::Entry, os::windows::process::CommandExt, process::Command};
+
+    // Keep the spawned PowerShell helpers from flashing console windows in
+    // release builds, where the app itself has no console.
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
     #[derive(Deserialize)]
     struct ProcessInfo {
@@ -107,10 +115,13 @@ pub fn enforce_allowed_apps(allowed_apps: &[String], pending: &mut HashMap<u32, 
     );
     let output = Command::new("powershell.exe")
         .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .creation_flags(CREATE_NO_WINDOW)
         .output();
 
     let Ok(output) = output else { return };
-    if !output.status.success() { return; }
+    if !output.status.success() {
+        return;
+    }
     let processes: Vec<ProcessInfo> = match serde_json::from_slice(&output.stdout) {
         Ok(processes) => processes,
         Err(_) => return,
@@ -121,30 +132,34 @@ pub fn enforce_allowed_apps(allowed_apps: &[String], pending: &mut HashMap<u32, 
     pending.retain(|pid, _| current_ids.contains(pid));
 
     for process in processes {
-        if !pending.contains_key(&process.id) {
-            let close_script = format!(
-                "try {{ $p = Get-Process -Id {}; if ($p.MainWindowHandle -ne 0) {{ [void]$p.CloseMainWindow() }} }} catch {{ }}",
-                process.id
-            );
-            let _ = Command::new("powershell.exe")
-                .args(["-NoProfile", "-NonInteractive", "-Command", &close_script])
-                .output();
-            pending.insert(process.id, Instant::now());
-        } else if pending
-            .get(&process.id)
-            .is_some_and(|requested_at| requested_at.elapsed() >= Duration::from_secs(30))
-        {
-            // The process is still a visible, disallowed desktop app after its
-            // 30-second grace period. PID is numeric and never shell-interpolated
-            // from user input.
-            let kill_script = format!(
-                "try {{ Stop-Process -Id {} -Force -ErrorAction Stop }} catch {{ }}",
-                process.id
-            );
-            let _ = Command::new("powershell.exe")
-                .args(["-NoProfile", "-NonInteractive", "-Command", &kill_script])
-                .output();
-            pending.remove(&process.id);
+        match pending.entry(process.id) {
+            Entry::Vacant(entry) => {
+                let close_script = format!(
+                    "try {{ $p = Get-Process -Id {}; if ($p.MainWindowHandle -ne 0) {{ [void]$p.CloseMainWindow() }} }} catch {{ }}",
+                    process.id
+                );
+                let _ = Command::new("powershell.exe")
+                    .args(["-NoProfile", "-NonInteractive", "-Command", &close_script])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .output();
+                entry.insert(Instant::now());
+            }
+            Entry::Occupied(entry) => {
+                if entry.get().elapsed() >= Duration::from_secs(30) {
+                    // The process is still a visible, disallowed desktop app
+                    // after its 30-second grace period. PID is numeric and
+                    // never shell-interpolated from user input.
+                    let kill_script = format!(
+                        "try {{ Stop-Process -Id {} -Force -ErrorAction Stop }} catch {{ }}",
+                        process.id
+                    );
+                    let _ = Command::new("powershell.exe")
+                        .args(["-NoProfile", "-NonInteractive", "-Command", &kill_script])
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .output();
+                    entry.remove();
+                }
+            }
         }
         let _ = &process.name;
     }
@@ -157,10 +172,16 @@ pub fn enforce_allowed_apps(_allowed_apps: &[String], _pending: &mut HashMap<u32
 mod tests {
     use super::{read_active_session, write_active_session, ActiveSession};
     use crate::activity::Activity;
-    use std::{env, fs, time::{SystemTime, UNIX_EPOCH}};
+    use std::{
+        env, fs,
+        time::{SystemTime, UNIX_EPOCH},
+    };
 
     fn temp_file() -> std::path::PathBuf {
-        let id = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let id = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
         env::temp_dir().join(format!("zanshin-session-{id}.json"))
     }
 

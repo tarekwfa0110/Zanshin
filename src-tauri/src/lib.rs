@@ -3,9 +3,14 @@ mod session;
 use activity::{Activity, ActivityInput};
 struct ActivityStorageLock(Mutex<()>);
 struct FocusSessionLock(Mutex<()>);
-use session::{ActiveSession, enforce_allowed_apps, read_active_session, unix_now, write_active_session};
-use std::{collections::HashMap, time::{Duration, Instant}};
 use fs2::FileExt;
+use session::{
+    enforce_allowed_apps, read_active_session, unix_now, write_active_session, ActiveSession,
+};
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
 use std::{
     fs::{self, File, OpenOptions},
     io::Write,
@@ -88,7 +93,7 @@ fn temporary_path(path: &Path) -> PathBuf {
     ))
 }
 
-fn write_atomically(path: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn write_atomically(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let temporary = temporary_path(path);
 
     let result = (|| {
@@ -149,7 +154,8 @@ fn get_activities(
     app: AppHandle,
     storage_lock: State<'_, ActivityStorageLock>,
 ) -> Result<Vec<Activity>, String> {
-    let _guard = storage_lock.0
+    let _guard = storage_lock
+        .0
         .lock()
         .map_err(|_| "Activity storage is unavailable.".to_string())?;
     let _store_lock = acquire_store_lock(&app)?;
@@ -163,7 +169,9 @@ fn add_activity(
     app: AppHandle,
     storage_lock: State<'_, ActivityStorageLock>,
 ) -> Result<Activity, String> {
-    let _guard = storage_lock.0.lock()
+    let _guard = storage_lock
+        .0
+        .lock()
         .map_err(|_| "Activity storage is unavailable.".to_string())?;
     let _store_lock = acquire_store_lock(&app)?;
 
@@ -194,7 +202,9 @@ fn delete_activity(
     app: AppHandle,
     storage_lock: State<'_, ActivityStorageLock>,
 ) -> Result<(), String> {
-    let _guard = storage_lock.0.lock()
+    let _guard = storage_lock
+        .0
+        .lock()
         .map_err(|_| "Activity storage is unavailable.".to_string())?;
     let _store_lock = acquire_store_lock(&app)?;
 
@@ -216,7 +226,9 @@ fn update_activity(
     app: AppHandle,
     storage_lock: State<'_, ActivityStorageLock>,
 ) -> Result<Activity, String> {
-    let _guard = storage_lock.0.lock()
+    let _guard = storage_lock
+        .0
+        .lock()
         .map_err(|_| "Activity storage is unavailable.".to_string())?;
     let _store_lock = acquire_store_lock(&app)?;
 
@@ -236,7 +248,6 @@ fn update_activity(
     Ok(activity)
 }
 
-
 fn active_session_file(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(app_data_dir(app)?.join("active_session.json"))
 }
@@ -246,10 +257,17 @@ fn get_active_session(
     app: AppHandle,
     session_lock: State<'_, FocusSessionLock>,
 ) -> Result<Option<ActiveSession>, String> {
-    let _guard = session_lock.0.lock().map_err(|_| "Session state is unavailable.".to_string())?;
+    let _guard = session_lock
+        .0
+        .lock()
+        .map_err(|_| "Session state is unavailable.".to_string())?;
+    let _store_lock = acquire_store_lock(&app)?;
     let path = active_session_file(&app)?;
     let session = read_active_session(&path)?;
-    if session.as_ref().is_some_and(|active| active.ends_at <= unix_now()) {
+    if session
+        .as_ref()
+        .is_some_and(|active| active.ends_at <= unix_now())
+    {
         write_active_session(&path, None)?;
         return Ok(None);
     }
@@ -263,16 +281,25 @@ fn start_session(
     storage_lock: State<'_, ActivityStorageLock>,
     session_lock: State<'_, FocusSessionLock>,
 ) -> Result<ActiveSession, String> {
-    let _session_guard = session_lock.0.lock().map_err(|_| "Session state is unavailable.".to_string())?;
+    let _session_guard = session_lock
+        .0
+        .lock()
+        .map_err(|_| "Session state is unavailable.".to_string())?;
+    let _storage_guard = storage_lock
+        .0
+        .lock()
+        .map_err(|_| "Activity storage is unavailable.".to_string())?;
+    let _store_lock = acquire_store_lock(&app)?;
+
     let path = active_session_file(&app)?;
     if read_active_session(&path)?.is_some_and(|active| active.ends_at > unix_now()) {
         return Err("A focus session is already active.".to_string());
     }
 
-    let _storage_guard = storage_lock.0.lock().map_err(|_| "Activity storage is unavailable.".to_string())?;
-    let _store_lock = acquire_store_lock(&app)?;
     let activities = read_activities(&app)?;
-    let activity = activities.into_iter().find(|activity| activity.id == activity_id)
+    let activity = activities
+        .into_iter()
+        .find(|activity| activity.id == activity_id)
         .ok_or_else(|| "Activity not found.".to_string())?;
 
     let started_at = unix_now();
@@ -282,7 +309,8 @@ fn start_session(
     let session = ActiveSession {
         activity,
         started_at,
-        ends_at: started_at.checked_add(duration)
+        ends_at: started_at
+            .checked_add(duration)
             .ok_or_else(|| "Session end time is out of range.".to_string())?,
     };
     write_active_session(&path, Some(&session))?;
@@ -290,11 +318,12 @@ fn start_session(
 }
 
 #[tauri::command]
-fn end_session(
-    app: AppHandle,
-    session_lock: State<'_, FocusSessionLock>,
-) -> Result<(), String> {
-    let _guard = session_lock.0.lock().map_err(|_| "Session state is unavailable.".to_string())?;
+fn end_session(app: AppHandle, session_lock: State<'_, FocusSessionLock>) -> Result<(), String> {
+    let _guard = session_lock
+        .0
+        .lock()
+        .map_err(|_| "Session state is unavailable.".to_string())?;
+    let _store_lock = acquire_store_lock(&app)?;
     write_active_session(&active_session_file(&app)?, None)
 }
 
@@ -303,18 +332,32 @@ fn start_session_monitor(app: AppHandle) {
         let mut pending_processes: HashMap<u32, Instant> = HashMap::new();
         loop {
             std::thread::sleep(Duration::from_secs(2));
-            let state = app.state::<FocusSessionLock>();
-            let Ok(_guard) = state.0.lock() else { continue };
-            let Ok(path) = active_session_file(&app) else { continue };
-            let Ok(Some(active)) = read_active_session(&path) else {
-                pending_processes.clear();
-                continue;
+
+            // Only hold the session lock while reading or updating the persisted
+            // session; enforcement shells out to PowerShell and can take seconds.
+            let active = {
+                let state = app.state::<FocusSessionLock>();
+                let Ok(_guard) = state.0.lock() else {
+                    continue;
+                };
+                let Ok(_store_lock) = acquire_store_lock(&app) else {
+                    continue;
+                };
+                let Ok(path) = active_session_file(&app) else {
+                    continue;
+                };
+                let Ok(Some(active)) = read_active_session(&path) else {
+                    pending_processes.clear();
+                    continue;
+                };
+                if active.ends_at <= unix_now() {
+                    let _ = write_active_session(&path, None);
+                    pending_processes.clear();
+                    continue;
+                }
+                active
             };
-            if active.ends_at <= unix_now() {
-                let _ = write_active_session(&path, None);
-                pending_processes.clear();
-                continue;
-            }
+
             enforce_allowed_apps(&active.activity.allowed_apps, &mut pending_processes);
         }
     });
