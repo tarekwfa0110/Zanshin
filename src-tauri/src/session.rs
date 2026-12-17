@@ -4,14 +4,33 @@ use std::{
     collections::HashMap,
     fs,
     path::Path,
+    process::Output,
+    sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ActiveSession {
+    #[serde(default)]
+    pub session_id: String,
     pub activity: Activity,
     pub started_at: u64,
     pub ends_at: u64,
+}
+
+pub fn new_session_id() -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+
+    format!(
+        "{}-{}-{}",
+        std::process::id(),
+        nanos,
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    )
 }
 
 pub fn read_active_session(path: &Path) -> Result<Option<ActiveSession>, String> {
@@ -38,6 +57,13 @@ pub fn write_active_session(path: &Path, session: Option<&ActiveSession>) -> Res
     crate::write_atomically(path, &bytes)
 }
 
+pub fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
 fn base64_encode(bytes: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut output = String::with_capacity(bytes.len().div_ceil(3) * 4);
@@ -61,64 +87,95 @@ fn base64_encode(bytes: &[u8]) -> String {
     output
 }
 
-pub fn unix_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
+fn normalized_allowed_apps(allowed_apps: &[String]) -> Vec<String> {
+    allowed_apps
+        .iter()
+        .map(|entry| {
+            let trimmed = entry.trim().to_lowercase();
+            if trimmed.ends_with(".exe") {
+                trimmed
+            } else {
+                format!("{trimmed}.exe")
+            }
+        })
+        .collect()
+}
+
+fn encoded_allowed_apps(allowed_apps: &[String]) -> String {
+    let allowed_json = serde_json::to_string(&normalized_allowed_apps(allowed_apps))
+        .unwrap_or_else(|_| "[]".to_string());
+    base64_encode(allowed_json.as_bytes())
+}
+
+const MAX_ENFORCEMENT_SCRIPT_LENGTH: usize = 28_000;
+
+// Only visible desktop applications are managed. Services and background
+// processes are deliberately excluded because they cannot receive WM_CLOSE.
+// StartTime identifies a specific process instance so a recycled PID is never
+// mistaken for the process that was classified.
+const LIST_SCRIPT: &str = r#"
+      [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+      $allowed = @((ConvertFrom-Json -InputObject $AllowedJson) | ForEach-Object { ([string]$_).ToLowerInvariant() })
+      $protected = @('explorer.exe','prodblock.exe','zanshin.exe','taskmgr.exe','powershell.exe','pwsh.exe','conhost.exe','windowsterminal.exe','sihost.exe','startmenuexperiencehost.exe','shellexperiencehost.exe','searchhost.exe','textinputhost.exe','lockapp.exe','dwm.exe','winlogon.exe','csrss.exe','services.exe','lsass.exe','smss.exe','system','registry')
+      $items = Get-Process | Where-Object { $_.MainWindowHandle -ne 0 -and $_.Id -ne $PID } | ForEach-Object {
+        try {
+          $created = [long]$_.StartTime.ToFileTimeUtc()
+          [pscustomobject]@{ id = [int]$_.Id; created_at = $created; name = ($_.ProcessName + '.exe').ToLowerInvariant() }
+        } catch { }
+      } | Where-Object { $_ -and $_.name -notin $allowed -and $_.name -notin $protected }
+      ConvertTo-Json -InputObject @($items) -Compress
+    "#;
+
+pub fn scan_script(allowed_apps: &[String]) -> String {
+    format!(
+        "$AllowedJson = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{}')); {}",
+        encoded_allowed_apps(allowed_apps),
+        LIST_SCRIPT
+    )
+}
+
+pub fn policy_fits_enforcement_transport(allowed_apps: &[String]) -> bool {
+    scan_script(allowed_apps).len() <= MAX_ENFORCEMENT_SCRIPT_LENGTH
+}
+
+// Every close/kill helper re-validates the persisted session before acting so
+// an ended, expired, or superseded session cannot still close or kill an app.
+// Exit code 0 means an action may proceed; 10 means the session is no longer
+// the one that authorized this pass.
+#[cfg(windows)]
+const SESSION_GUARD: &str = r#"
+$ErrorActionPreference = 'Stop'
+try {
+  $activeSession = (Get-Content -Raw -LiteralPath $env:ZANSHIN_SESSION_FILE) | ConvertFrom-Json
+  if ($activeSession.session_id -ne $env:ZANSHIN_SESSION_ID) { exit 10 }
+  if ([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() -ge [long]$activeSession.ends_at) { exit 10 }
+} catch { exit 10 }
+"#;
+
+pub trait PowerShellRunner {
+    fn run(&mut self, script: &str) -> Option<Output>;
 }
 
 #[cfg(windows)]
-pub fn enforce_allowed_apps(allowed_apps: &[String], pending: &mut HashMap<u32, Instant>) {
-    use std::{collections::hash_map::Entry, os::windows::process::CommandExt, process::Command};
-
-    // Keep the spawned PowerShell helpers from flashing console windows in
-    // release builds, where the app itself has no console.
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+pub fn enforce_allowed_apps(
+    allowed_apps: &[String],
+    pending: &mut HashMap<(u32, i64), Instant>,
+    runner: &mut dyn PowerShellRunner,
+) {
+    use std::collections::{hash_map::Entry, HashSet};
 
     #[derive(Deserialize)]
     struct ProcessInfo {
         id: u32,
-        name: String,
+        created_at: i64,
+        #[serde(rename = "name")]
+        _name: String,
     }
 
-    // Only visible desktop applications are managed. Services and background
-    // processes are deliberately excluded because they cannot receive WM_CLOSE.
-    const LIST_SCRIPT: &str = r#"
-      $allowed = @((ConvertFrom-Json -InputObject $AllowedJson) | ForEach-Object { ([string]$_).ToLowerInvariant() })
-      $protected = @('explorer.exe','prodblock.exe','zanshin.exe','taskmgr.exe','powershell.exe','pwsh.exe','conhost.exe','windowsterminal.exe','sihost.exe','startmenuexperiencehost.exe','shellexperiencehost.exe','searchhost.exe','textinputhost.exe','lockapp.exe','dwm.exe','winlogon.exe','csrss.exe','services.exe','lsass.exe','smss.exe','system','registry')
-      $items = Get-Process | Where-Object { $_.MainWindowHandle -ne 0 -and $_.Id -ne $PID } | ForEach-Object {
-        [pscustomobject]@{ id = [int]$_.Id; name = ($_.ProcessName + '.exe').ToLowerInvariant() }
-      } | Where-Object { $_.name -notin $allowed -and $_.name -notin $protected }
-      ConvertTo-Json -InputObject @($items) -Compress
-    "#;
-
-    let allowed_json = serde_json::to_string(
-        &allowed_apps
-            .iter()
-            .map(|entry| {
-                let trimmed = entry.trim().to_lowercase();
-                if trimmed.to_lowercase().ends_with(".exe") {
-                    trimmed
-                } else {
-                    format!("{trimmed}.exe")
-                }
-            })
-            .collect::<Vec<_>>(),
-    )
-    .unwrap_or_else(|_| "[]".to_string());
-
-    let encoded_allowed = base64_encode(allowed_json.as_bytes());
-    let script = format!(
-        "$AllowedJson = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{}')); {}",
-        encoded_allowed, LIST_SCRIPT
-    );
-    let output = Command::new("powershell.exe")
-        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
-
-    let Ok(output) = output else { return };
+    let script = scan_script(allowed_apps);
+    let Some(output) = runner.run(&script) else {
+        return;
+    };
     if !output.status.success() {
         return;
     }
@@ -127,50 +184,59 @@ pub fn enforce_allowed_apps(allowed_apps: &[String], pending: &mut HashMap<u32, 
         Err(_) => return,
     };
 
-    let current_ids: std::collections::HashSet<u32> =
-        processes.iter().map(|process| process.id).collect();
-    pending.retain(|pid, _| current_ids.contains(pid));
+    let current: HashSet<(u32, i64)> = processes
+        .iter()
+        .map(|process| (process.id, process.created_at))
+        .collect();
+    pending.retain(|identity, _| current.contains(identity));
 
     for process in processes {
-        match pending.entry(process.id) {
+        match pending.entry((process.id, process.created_at)) {
             Entry::Vacant(entry) => {
                 let close_script = format!(
-                    "try {{ $p = Get-Process -Id {}; if ($p.MainWindowHandle -ne 0) {{ [void]$p.CloseMainWindow() }} }} catch {{ }}",
-                    process.id
+                    "{SESSION_GUARD}\ntry {{ $p = Get-Process -Id {pid} -ErrorAction Stop; if ($p.MainWindowHandle -eq 0) {{ exit 1 }}; if ($p.StartTime.ToFileTimeUtc() -ne {created}) {{ exit 1 }}; if ($p.CloseMainWindow()) {{ exit 0 }} else {{ exit 1 }} }} catch {{ exit 1 }}",
+                    pid = process.id,
+                    created = process.created_at
                 );
-                let _ = Command::new("powershell.exe")
-                    .args(["-NoProfile", "-NonInteractive", "-Command", &close_script])
-                    .creation_flags(CREATE_NO_WINDOW)
-                    .output();
-                entry.insert(Instant::now());
+                let dispatched = runner
+                    .run(&close_script)
+                    .is_some_and(|output| output.status.success());
+                if dispatched {
+                    entry.insert(Instant::now());
+                }
             }
             Entry::Occupied(entry) => {
                 if entry.get().elapsed() >= Duration::from_secs(30) {
-                    // The process is still a visible, disallowed desktop app
-                    // after its 30-second grace period. PID is numeric and
-                    // never shell-interpolated from user input.
+                    // The same process instance is still a visible, disallowed
+                    // desktop app after its 30-second grace period. PID and
+                    // creation time are numeric and never interpolated from
+                    // user input.
                     let kill_script = format!(
-                        "try {{ Stop-Process -Id {} -Force -ErrorAction Stop }} catch {{ }}",
-                        process.id
+                        "{SESSION_GUARD}\ntry {{ $p = Get-Process -Id {pid} -ErrorAction Stop; if ($p.StartTime.ToFileTimeUtc() -ne {created}) {{ exit 0 }}; Stop-Process -Id {pid} -Force -ErrorAction Stop; exit 0 }} catch {{ exit 0 }}",
+                        pid = process.id,
+                        created = process.created_at
                     );
-                    let _ = Command::new("powershell.exe")
-                        .args(["-NoProfile", "-NonInteractive", "-Command", &kill_script])
-                        .creation_flags(CREATE_NO_WINDOW)
-                        .output();
+                    let _ = runner.run(&kill_script);
                     entry.remove();
                 }
             }
         }
-        let _ = &process.name;
     }
 }
 
 #[cfg(not(windows))]
-pub fn enforce_allowed_apps(_allowed_apps: &[String], _pending: &mut HashMap<u32, Instant>) {}
+pub fn enforce_allowed_apps(
+    _allowed_apps: &[String],
+    _pending: &mut HashMap<(u32, i64), Instant>,
+    _runner: &mut dyn PowerShellRunner,
+) {
+}
 
 #[cfg(test)]
 mod tests {
-    use super::{read_active_session, write_active_session, ActiveSession};
+    use super::{
+        policy_fits_enforcement_transport, read_active_session, write_active_session, ActiveSession,
+    };
     use crate::activity::Activity;
     use std::{
         env, fs,
@@ -189,6 +255,7 @@ mod tests {
     fn persists_and_restores_session_snapshot() {
         let path = temp_file();
         let session = ActiveSession {
+            session_id: "session-1".into(),
             activity: Activity {
                 id: 9,
                 name: "Study".into(),
@@ -203,6 +270,7 @@ mod tests {
 
         write_active_session(&path, Some(&session)).unwrap();
         let restored = read_active_session(&path).unwrap().unwrap();
+        assert_eq!(restored.session_id, "session-1");
         assert_eq!(restored.activity.id, 9);
         assert_eq!(restored.started_at, 100);
         assert_eq!(restored.ends_at, 3700);
@@ -210,5 +278,14 @@ mod tests {
         write_active_session(&path, None).unwrap();
         assert!(read_active_session(&path).unwrap().is_none());
         let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn rejects_policies_too_large_for_the_command_line() {
+        let small = vec!["zed.exe".to_string()];
+        assert!(policy_fits_enforcement_transport(&small));
+
+        let oversized = vec!["a".repeat(40_000)];
+        assert!(!policy_fits_enforcement_transport(&oversized));
     }
 }

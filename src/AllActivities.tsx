@@ -13,6 +13,8 @@ export default function AllActivities() {
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [editingActivity, setEditingActivity] = useState<Activity | undefined>();
   const [activeSession, setActiveSession] = useState<ActiveSession | null>(null);
+  const [isConfirmingEnd, setIsConfirmingEnd] = useState(false);
+  const [enforcementSupported, setEnforcementSupported] = useState(true);
   const [clock, setClock] = useState(Date.now());
   const editRequestRef = useRef(0);
 
@@ -20,6 +22,9 @@ export default function AllActivities() {
     invoke<ActiveSession | null>("get_active_session")
       .then(setActiveSession)
       .catch((error: unknown) => setActionError(String(error)));
+    invoke<boolean>("enforcement_supported")
+      .then(setEnforcementSupported)
+      .catch(() => setEnforcementSupported(false));
     const timer = window.setInterval(() => setClock(Date.now()), 1000);
     return () => window.clearInterval(timer);
   }, []);
@@ -36,17 +41,19 @@ export default function AllActivities() {
     try {
       const session = await invoke<ActiveSession>("start_session", { activityId: activity.id });
       setActiveSession(session);
+      setIsConfirmingEnd(false);
     } catch (error) {
       setActionError(String(error));
     }
   };
 
-  const endFocusSession = async (emergency = false) => {
+  const endFocusSession = async () => {
     if (!activeSession) return;
-    if (!emergency && !window.confirm("End this focus session early?")) return;
+    setActionError(null);
     try {
-      await invoke("end_session");
+      await invoke("end_session", { sessionId: activeSession.session_id });
       setActiveSession(null);
+      setIsConfirmingEnd(false);
     } catch (error) {
       setActionError(String(error));
     }
@@ -59,7 +66,15 @@ export default function AllActivities() {
 
   useEffect(() => {
     if (activeSession && remainingSeconds === 0) {
-      invoke<ActiveSession | null>("get_active_session").then(setActiveSession).catch(() => setActiveSession(null));
+      invoke<ActiveSession | null>("get_active_session")
+        .then((session) => {
+          setActiveSession(session);
+          if (!session) setIsConfirmingEnd(false);
+        })
+        .catch(() => {
+          setActiveSession(null);
+          setIsConfirmingEnd(false);
+        });
     }
   }, [activeSession, remainingSeconds]);
 
@@ -151,11 +166,38 @@ export default function AllActivities() {
               <p className="text-xs font-semibold uppercase tracking-[0.18em] text-blue-700 dark:text-blue-300">Focus session active</p>
               <h2 className="mt-1 text-xl font-semibold text-slate-900 dark:text-slate-100">{activeSession.activity.name}</h2>
               <p className="mt-1 text-sm text-slate-600 dark:text-slate-300">Time remaining: <span className="font-semibold tabular-nums">{remainingTime}</span></p>
-              <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">Allowed apps are enforced until the session ends.</p>
+              <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                {enforcementSupported
+                  ? "Allowed apps are enforced until the session ends."
+                  : "Timer-only session: app blocking isn't available on this platform."}
+              </p>
             </div>
-            <div className="flex flex-wrap gap-2">
-              <button type="button" onClick={() => void endFocusSession(false)} className="rounded-full border border-slate-300 px-4 py-2 text-sm font-medium text-slate-700 transition hover:bg-white dark:border-slate-600 dark:text-slate-200 dark:hover:bg-slate-900">End early</button>
-              <button type="button" onClick={() => void endFocusSession(true)} className="rounded-full bg-red-600 px-4 py-2 text-sm font-medium text-white transition hover:bg-red-500">Emergency exit</button>
+            <div className="flex flex-col items-end gap-2">
+              {isConfirmingEnd && (
+                <div
+                  role="alertdialog"
+                  aria-label="Confirm ending focus session"
+                  className="flex flex-wrap items-center justify-end gap-2 rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-900 dark:border-amber-700 dark:bg-amber-950/40 dark:text-amber-200"
+                >
+                  <span>End this focus session early?</span>
+                  <button type="button" onClick={() => void endFocusSession()} className="rounded-full bg-amber-600 px-3 py-1.5 text-xs font-medium text-white transition hover:bg-amber-500">
+                    Confirm end
+                  </button>
+                  <button type="button" onClick={() => setIsConfirmingEnd(false)} className="rounded-full border border-amber-400 px-3 py-1.5 text-xs font-medium transition hover:bg-amber-100 dark:hover:bg-amber-900/40">
+                    Keep focusing
+                  </button>
+                </div>
+              )}
+              <div className="flex flex-wrap gap-2">
+                {!isConfirmingEnd && (
+                  <button type="button" onClick={() => setIsConfirmingEnd(true)} className="rounded-full border border-slate-300 px-4 py-2 text-sm font-medium text-slate-700 transition hover:bg-white dark:border-slate-600 dark:text-slate-200 dark:hover:bg-slate-900">
+                    End early
+                  </button>
+                )}
+                <button type="button" onClick={() => void endFocusSession()} className="rounded-full bg-red-600 px-4 py-2 text-sm font-medium text-white transition hover:bg-red-500">
+                  Emergency exit
+                </button>
+              </div>
             </div>
           </div>
         </section>

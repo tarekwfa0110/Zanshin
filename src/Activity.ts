@@ -8,6 +8,7 @@ export type Activity = {
 };
 
 export type ActiveSession = {
+    session_id: string;
     activity: Activity;
     started_at: number;
     ends_at: number;

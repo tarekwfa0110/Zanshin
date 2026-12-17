@@ -5,7 +5,8 @@ struct ActivityStorageLock(Mutex<()>);
 struct FocusSessionLock(Mutex<()>);
 use fs2::FileExt;
 use session::{
-    enforce_allowed_apps, read_active_session, unix_now, write_active_session, ActiveSession,
+    enforce_allowed_apps, new_session_id, read_active_session, unix_now, write_active_session,
+    ActiveSession, PowerShellRunner,
 };
 use std::{
     collections::HashMap,
@@ -302,11 +303,17 @@ fn start_session(
         .find(|activity| activity.id == activity_id)
         .ok_or_else(|| "Activity not found.".to_string())?;
 
+    #[cfg(windows)]
+    if !session::policy_fits_enforcement_transport(&activity.allowed_apps) {
+        return Err("Allowed apps list is too large to enforce on Windows.".to_string());
+    }
+
     let started_at = unix_now();
     let duration = u64::from(activity.duration_minutes)
         .checked_mul(60)
         .ok_or_else(|| "Session duration is too long.".to_string())?;
     let session = ActiveSession {
+        session_id: new_session_id(),
         activity,
         started_at,
         ends_at: started_at
@@ -318,18 +325,84 @@ fn start_session(
 }
 
 #[tauri::command]
-fn end_session(app: AppHandle, session_lock: State<'_, FocusSessionLock>) -> Result<(), String> {
+fn end_session(
+    session_id: String,
+    app: AppHandle,
+    session_lock: State<'_, FocusSessionLock>,
+) -> Result<(), String> {
     let _guard = session_lock
         .0
         .lock()
         .map_err(|_| "Session state is unavailable.".to_string())?;
     let _store_lock = acquire_store_lock(&app)?;
-    write_active_session(&active_session_file(&app)?, None)
+    let path = active_session_file(&app)?;
+
+    match read_active_session(&path)? {
+        Some(active) if active.session_id == session_id || active.ends_at <= unix_now() => {
+            write_active_session(&path, None)
+        }
+        Some(_) => Err("The active focus session has changed.".to_string()),
+        None => Ok(()),
+    }
+}
+
+#[tauri::command]
+fn enforcement_supported() -> bool {
+    cfg!(windows)
+}
+
+struct SessionEnforcementRunner<'a> {
+    app: &'a AppHandle,
+    session_id: &'a str,
+}
+
+impl PowerShellRunner for SessionEnforcementRunner<'_> {
+    fn run(&mut self, script: &str) -> Option<std::process::Output> {
+        let store_lock = acquire_store_lock(self.app).ok()?;
+        let path = active_session_file(self.app).ok()?;
+        let active = read_active_session(&path).ok()??;
+        if active.session_id != self.session_id || active.ends_at <= unix_now() {
+            return None;
+        }
+
+        #[cfg(windows)]
+        {
+            use std::{
+                os::windows::process::CommandExt,
+                process::{Command, Stdio},
+            };
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+            let mut command = Command::new("powershell.exe");
+            command
+                .args(["-NoProfile", "-NonInteractive", "-Command", script])
+                .env("ZANSHIN_SESSION_FILE", &path)
+                .env("ZANSHIN_SESSION_ID", self.session_id)
+                .creation_flags(CREATE_NO_WINDOW)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null());
+
+            // Spawn while holding the store lock so that once end_session
+            // returns, no helper authorized by the ended session can start.
+            // The lock is released before waiting for PowerShell to finish.
+            let child = command.spawn().ok()?;
+            drop(store_lock);
+            child.wait_with_output().ok()
+        }
+
+        #[cfg(not(windows))]
+        {
+            let _ = (script, store_lock);
+            None
+        }
+    }
 }
 
 fn start_session_monitor(app: AppHandle) {
     std::thread::spawn(move || {
-        let mut pending_processes: HashMap<u32, Instant> = HashMap::new();
+        let mut pending_processes: HashMap<(u32, i64), Instant> = HashMap::new();
+        let mut last_session_id: Option<String> = None;
         loop {
             std::thread::sleep(Duration::from_secs(2));
 
@@ -348,17 +421,32 @@ fn start_session_monitor(app: AppHandle) {
                 };
                 let Ok(Some(active)) = read_active_session(&path) else {
                     pending_processes.clear();
+                    last_session_id = None;
                     continue;
                 };
                 if active.ends_at <= unix_now() {
                     let _ = write_active_session(&path, None);
                     pending_processes.clear();
+                    last_session_id = None;
                     continue;
                 }
                 active
             };
 
-            enforce_allowed_apps(&active.activity.allowed_apps, &mut pending_processes);
+            if last_session_id.as_deref() != Some(active.session_id.as_str()) {
+                pending_processes.clear();
+                last_session_id = Some(active.session_id.clone());
+            }
+
+            let mut runner = SessionEnforcementRunner {
+                app: &app,
+                session_id: &active.session_id,
+            };
+            enforce_allowed_apps(
+                &active.activity.allowed_apps,
+                &mut pending_processes,
+                &mut runner,
+            );
         }
     });
 }
@@ -380,7 +468,8 @@ pub fn run() {
             update_activity,
             get_active_session,
             start_session,
-            end_session
+            end_session,
+            enforcement_supported
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
