@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import type { Activity } from "./Activity";
 import FormModal from "./FormModal";
+import type { ActiveSession } from "./Activity";
 
 export default function AllActivities() {
   const [activities, setActivities] = useState<Activity[]>([]);
@@ -11,7 +12,17 @@ export default function AllActivities() {
   const [actionError, setActionError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [editingActivity, setEditingActivity] = useState<Activity | undefined>();
+  const [activeSession, setActiveSession] = useState<ActiveSession | null>(null);
+  const [clock, setClock] = useState(Date.now());
   const editRequestRef = useRef(0);
+
+  useEffect(() => {
+    invoke<ActiveSession | null>("get_active_session")
+      .then(setActiveSession)
+      .catch((error: unknown) => setActionError(String(error)));
+    const timer = window.setInterval(() => setClock(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, []);
 
   useEffect(() => {
     invoke<Activity[]>("get_activities")
@@ -19,6 +30,38 @@ export default function AllActivities() {
       .catch((error: unknown) => setLoadError(String(error)))
       .finally(() => setIsLoading(false));
   }, []);
+
+  const startFocusSession = async (activity: Activity) => {
+    setActionError(null);
+    try {
+      const session = await invoke<ActiveSession>("start_session", { activityId: activity.id });
+      setActiveSession(session);
+    } catch (error) {
+      setActionError(String(error));
+    }
+  };
+
+  const endFocusSession = async (emergency = false) => {
+    if (!activeSession) return;
+    if (!emergency && !window.confirm("End this focus session early?")) return;
+    try {
+      await invoke("end_session");
+      setActiveSession(null);
+    } catch (error) {
+      setActionError(String(error));
+    }
+  };
+
+  const remainingSeconds = activeSession
+    ? Math.max(0, activeSession.ends_at - Math.floor(clock / 1000))
+    : 0;
+  const remainingTime = `${Math.floor(remainingSeconds / 60)}:${String(remainingSeconds % 60).padStart(2, "0")}`;
+
+  useEffect(() => {
+    if (activeSession && remainingSeconds === 0) {
+      invoke<ActiveSession | null>("get_active_session").then(setActiveSession).catch(() => setActiveSession(null));
+    }
+  }, [activeSession, remainingSeconds]);
 
   const updateActivity = async (id: number, activity: Activity) => {
     const updated = await invoke<Activity>("update_activity", { id, activity });
@@ -101,6 +144,23 @@ export default function AllActivities() {
         </p>
       )}
 
+      {activeSession && (
+        <section className="mb-6 rounded-2xl border border-blue-200 bg-blue-50 p-5 dark:border-blue-900/60 dark:bg-blue-950/30" aria-live="polite">
+          <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
+            <div>
+              <p className="text-xs font-semibold uppercase tracking-[0.18em] text-blue-700 dark:text-blue-300">Focus session active</p>
+              <h2 className="mt-1 text-xl font-semibold text-slate-900 dark:text-slate-100">{activeSession.activity.name}</h2>
+              <p className="mt-1 text-sm text-slate-600 dark:text-slate-300">Time remaining: <span className="font-semibold tabular-nums">{remainingTime}</span></p>
+              <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">Allowed apps are enforced until the session ends.</p>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <button type="button" onClick={() => void endFocusSession(false)} className="rounded-full border border-slate-300 px-4 py-2 text-sm font-medium text-slate-700 transition hover:bg-white dark:border-slate-600 dark:text-slate-200 dark:hover:bg-slate-900">End early</button>
+              <button type="button" onClick={() => void endFocusSession(true)} className="rounded-full bg-red-600 px-4 py-2 text-sm font-medium text-white transition hover:bg-red-500">Emergency exit</button>
+            </div>
+          </div>
+        </section>
+      )}
+
       {isLoading ? (
         <p className="text-sm text-slate-500">Loading activities...</p>
       ) : activities.length === 0 ? (
@@ -167,7 +227,20 @@ export default function AllActivities() {
                     )}
                   </div>
 
-                  <div className="mt-4 flex gap-2">
+                  <div className="mt-4 flex flex-wrap items-center gap-3">
+                    <button
+                      type="button"
+                      disabled={Boolean(activeSession)}
+                      onClick={() => void startFocusSession(activity)}
+                      className="rounded-full bg-blue-600 px-4 py-2 text-sm font-medium text-white transition hover:bg-blue-500 disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      {activeSession?.activity.id === activity.id ? "Session active" : "Start session"}
+                    </button>
+                    {!activeSession && activity.allowed_apps.length === 0 && (
+                      <span className="text-xs text-amber-700 dark:text-amber-300">No apps allowed during this session</span>
+                    )}
+                  </div>
+                  <div className="mt-3 flex gap-2">
                     <button
                       type="button"
                       onClick={() => {

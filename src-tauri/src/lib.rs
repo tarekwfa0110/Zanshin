@@ -1,5 +1,10 @@
 mod activity;
+mod session;
 use activity::{Activity, ActivityInput};
+struct ActivityStorageLock(Mutex<()>);
+struct FocusSessionLock(Mutex<()>);
+use session::{ActiveSession, enforce_allowed_apps, read_active_session, unix_now, write_active_session};
+use std::{collections::HashMap, time::{Duration, Instant}};
 use fs2::FileExt;
 use std::{
     fs::{self, File, OpenOptions},
@@ -142,9 +147,9 @@ fn write_last_id(app: &AppHandle, id: i32) -> Result<(), String> {
 #[tauri::command]
 fn get_activities(
     app: AppHandle,
-    storage_lock: State<'_, Mutex<()>>,
+    storage_lock: State<'_, ActivityStorageLock>,
 ) -> Result<Vec<Activity>, String> {
-    let _guard = storage_lock
+    let _guard = storage_lock.0
         .lock()
         .map_err(|_| "Activity storage is unavailable.".to_string())?;
     let _store_lock = acquire_store_lock(&app)?;
@@ -156,10 +161,9 @@ fn get_activities(
 fn add_activity(
     activity: ActivityInput,
     app: AppHandle,
-    storage_lock: State<'_, Mutex<()>>,
+    storage_lock: State<'_, ActivityStorageLock>,
 ) -> Result<Activity, String> {
-    let _guard = storage_lock
-        .lock()
+    let _guard = storage_lock.0.lock()
         .map_err(|_| "Activity storage is unavailable.".to_string())?;
     let _store_lock = acquire_store_lock(&app)?;
 
@@ -188,10 +192,9 @@ fn add_activity(
 fn delete_activity(
     id: i32,
     app: AppHandle,
-    storage_lock: State<'_, Mutex<()>>,
+    storage_lock: State<'_, ActivityStorageLock>,
 ) -> Result<(), String> {
-    let _guard = storage_lock
-        .lock()
+    let _guard = storage_lock.0.lock()
         .map_err(|_| "Activity storage is unavailable.".to_string())?;
     let _store_lock = acquire_store_lock(&app)?;
 
@@ -211,10 +214,9 @@ fn update_activity(
     id: i32,
     mut activity: Activity,
     app: AppHandle,
-    storage_lock: State<'_, Mutex<()>>,
+    storage_lock: State<'_, ActivityStorageLock>,
 ) -> Result<Activity, String> {
-    let _guard = storage_lock
-        .lock()
+    let _guard = storage_lock.0.lock()
         .map_err(|_| "Activity storage is unavailable.".to_string())?;
     let _store_lock = acquire_store_lock(&app)?;
 
@@ -234,16 +236,108 @@ fn update_activity(
     Ok(activity)
 }
 
+
+fn active_session_file(app: &AppHandle) -> Result<PathBuf, String> {
+    Ok(app_data_dir(app)?.join("active_session.json"))
+}
+
+#[tauri::command]
+fn get_active_session(
+    app: AppHandle,
+    session_lock: State<'_, FocusSessionLock>,
+) -> Result<Option<ActiveSession>, String> {
+    let _guard = session_lock.0.lock().map_err(|_| "Session state is unavailable.".to_string())?;
+    let path = active_session_file(&app)?;
+    let session = read_active_session(&path)?;
+    if session.as_ref().is_some_and(|active| active.ends_at <= unix_now()) {
+        write_active_session(&path, None)?;
+        return Ok(None);
+    }
+    Ok(session)
+}
+
+#[tauri::command]
+fn start_session(
+    activity_id: i32,
+    app: AppHandle,
+    storage_lock: State<'_, ActivityStorageLock>,
+    session_lock: State<'_, FocusSessionLock>,
+) -> Result<ActiveSession, String> {
+    let _session_guard = session_lock.0.lock().map_err(|_| "Session state is unavailable.".to_string())?;
+    let path = active_session_file(&app)?;
+    if read_active_session(&path)?.is_some_and(|active| active.ends_at > unix_now()) {
+        return Err("A focus session is already active.".to_string());
+    }
+
+    let _storage_guard = storage_lock.0.lock().map_err(|_| "Activity storage is unavailable.".to_string())?;
+    let _store_lock = acquire_store_lock(&app)?;
+    let activities = read_activities(&app)?;
+    let activity = activities.into_iter().find(|activity| activity.id == activity_id)
+        .ok_or_else(|| "Activity not found.".to_string())?;
+
+    let started_at = unix_now();
+    let duration = u64::from(activity.duration_minutes)
+        .checked_mul(60)
+        .ok_or_else(|| "Session duration is too long.".to_string())?;
+    let session = ActiveSession {
+        activity,
+        started_at,
+        ends_at: started_at.checked_add(duration)
+            .ok_or_else(|| "Session end time is out of range.".to_string())?,
+    };
+    write_active_session(&path, Some(&session))?;
+    Ok(session)
+}
+
+#[tauri::command]
+fn end_session(
+    app: AppHandle,
+    session_lock: State<'_, FocusSessionLock>,
+) -> Result<(), String> {
+    let _guard = session_lock.0.lock().map_err(|_| "Session state is unavailable.".to_string())?;
+    write_active_session(&active_session_file(&app)?, None)
+}
+
+fn start_session_monitor(app: AppHandle) {
+    std::thread::spawn(move || {
+        let mut pending_processes: HashMap<u32, Instant> = HashMap::new();
+        loop {
+            std::thread::sleep(Duration::from_secs(2));
+            let state = app.state::<FocusSessionLock>();
+            let Ok(_guard) = state.0.lock() else { continue };
+            let Ok(path) = active_session_file(&app) else { continue };
+            let Ok(Some(active)) = read_active_session(&path) else {
+                pending_processes.clear();
+                continue;
+            };
+            if active.ends_at <= unix_now() {
+                let _ = write_active_session(&path, None);
+                pending_processes.clear();
+                continue;
+            }
+            enforce_allowed_apps(&active.activity.allowed_apps, &mut pending_processes);
+        }
+    });
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
-        .manage(Mutex::new(()))
+        .manage(ActivityStorageLock(Mutex::new(())))
+        .manage(FocusSessionLock(Mutex::new(())))
+        .setup(|app| {
+            start_session_monitor(app.handle().clone());
+            Ok(())
+        })
         .plugin(tauri_plugin_opener::init())
         .invoke_handler(tauri::generate_handler![
             get_activities,
             add_activity,
             delete_activity,
-            update_activity
+            update_activity,
+            get_active_session,
+            start_session,
+            end_session
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

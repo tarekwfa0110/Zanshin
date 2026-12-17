@@ -6,3 +6,9 @@ export type Activity = {
     allowed_apps: string[];
     allowed_websites: string[];
 };
+
+export type ActiveSession = {
+    activity: Activity;
+    started_at: number;
+    ends_at: number;
+};
