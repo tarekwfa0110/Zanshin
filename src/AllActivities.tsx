@@ -4,6 +4,7 @@ import { Link } from "react-router-dom";
 import type { Activity } from "./Activity";
 import FormModal from "./FormModal";
 import SessionControls from "./SessionControls";
+import SessionPrepDialog from "./SessionPrepDialog";
 import { useActiveSession } from "./useActiveSession";
 
 export default function AllActivities() {
@@ -13,6 +14,8 @@ export default function AllActivities() {
   const [actionError, setActionError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [editingActivity, setEditingActivity] = useState<Activity | undefined>();
+  const [prepActivity, setPrepActivity] = useState<Activity | null>(null);
+  const prepTriggerRef = useRef<HTMLButtonElement | null>(null);
   const editRequestRef = useRef(0);
   const {
     activeSession,
@@ -29,11 +32,20 @@ export default function AllActivities() {
   } = useActiveSession();
 
   const handleStartSession = async (activity: Activity) => {
-    if (await startSession(activity)) return;
+    setActionError(null);
+    if (await startSession(activity)) {
+      setPrepActivity(null);
+      return;
+    }
     // Refresh after a rejection so any changed policy is displayed before retry.
     try {
       const latest = await invoke<Activity[]>("get_activities");
       setActivities(latest);
+      setPrepActivity((current) =>
+        current && current.id === activity.id
+          ? (latest.find((candidate) => candidate.id === activity.id) ?? null)
+          : current,
+      );
     } catch (error) {
       setActionError(String(error));
     }
@@ -121,10 +133,14 @@ export default function AllActivities() {
           Couldn't load activities: {loadError}
         </p>
       )}
-      {(actionError || sessionError) && !editingActivity && (
-        <p role="alert" className="mb-4 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">
-          {actionError ?? sessionError}
-        </p>
+      {(actionError || sessionError) && !editingActivity && !prepActivity && (
+        <div
+          role="alert"
+          className="mb-4 space-y-1 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700"
+        >
+          {actionError && <p>{actionError}</p>}
+          {sessionError && <p>{sessionError}</p>}
+        </div>
       )}
 
       {activeSession && (
@@ -238,7 +254,11 @@ export default function AllActivities() {
                     <button
                       type="button"
                       disabled={Boolean(activeSession) || isStarting}
-                      onClick={() => void handleStartSession(activity)}
+                      onClick={(event) => {
+                        prepTriggerRef.current = event.currentTarget;
+                        setActionError(null);
+                        setPrepActivity(activity);
+                      }}
                       className="rounded-full bg-blue-600 px-4 py-2 text-sm font-medium text-white transition hover:bg-blue-500 disabled:cursor-not-allowed disabled:opacity-50"
                     >
                       {activeSession?.activity.id === activity.id ? "Session active" : "Start session"}
@@ -274,6 +294,18 @@ export default function AllActivities() {
             </article>
           ))}
         </section>
+      )}
+
+      {prepActivity && (
+        <SessionPrepDialog
+          activity={prepActivity}
+          enforcementSupported={enforcementSupported}
+          isStarting={isStarting}
+          error={[sessionError, actionError].filter(Boolean).join(" ") || null}
+          onClose={() => setPrepActivity(null)}
+          onStart={() => void handleStartSession(prepActivity)}
+          returnFocusRef={prepTriggerRef}
+        />
       )}
 
       {editingActivity && (

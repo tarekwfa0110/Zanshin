@@ -5,14 +5,8 @@ import FormModal from "./FormModal";
 import type { Activity } from "./Activity";
 import { Link } from "react-router-dom";
 import SessionControls from "./SessionControls";
+import SessionPrepDialog from "./SessionPrepDialog";
 import { useActiveSession } from "./useActiveSession";
-
-const FOCUSABLE_SELECTOR =
-  'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
-
-function getFocusableElements(container: HTMLElement) {
-  return Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR));
-}
 
 function parseTypicalTimeToMinutes(value: string) {
   const [hoursText, minutesText] = value.split(":");
@@ -55,7 +49,6 @@ function App() {
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [prepActivity, setPrepActivity] = useState<Activity | null>(null);
-  const prepDialogRef = useRef<HTMLDivElement>(null);
   const prepTriggerRef = useRef<HTMLButtonElement | null>(null);
   const {
     activeSession,
@@ -71,19 +64,6 @@ function App() {
     startSession,
     endSession,
   } = useActiveSession();
-
-  const isPrepOpen = prepActivity !== null;
-
-  useEffect(() => {
-    if (!isPrepOpen) return;
-    const dialog = prepDialogRef.current;
-    if (!dialog) return;
-    dialog.focus();
-    const trigger = prepTriggerRef.current;
-    return () => {
-      if (trigger?.isConnected) trigger.focus();
-    };
-  }, [isPrepOpen]);
 
   useEffect(() => {
     invoke<Activity[]>("get_activities")
@@ -352,115 +332,15 @@ function App() {
       </div>
 
       {prepActivity && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 px-4 py-6 backdrop-blur-sm"
-          onKeyDown={(event) => {
-            if (event.key === "Escape" && !isStarting) {
-              setPrepActivity(null);
-              return;
-            }
-            if (event.key !== "Tab") return;
-            const dialog = prepDialogRef.current;
-            if (!dialog) return;
-            const focusable = getFocusableElements(dialog);
-            if (focusable.length === 0) {
-              event.preventDefault();
-              dialog.focus();
-              return;
-            }
-            const first = focusable[0];
-            const last = focusable[focusable.length - 1];
-            const active = document.activeElement;
-            if (event.shiftKey) {
-              if (active === first || active === dialog || !dialog.contains(active)) {
-                event.preventDefault();
-                last.focus();
-              }
-            } else if (active === dialog || active === last || !dialog.contains(active)) {
-              event.preventDefault();
-              first.focus();
-            }
-          }}
-          tabIndex={-1}
-        >
-          <div
-            ref={prepDialogRef}
-            role="dialog"
-            aria-modal="true"
-            aria-label={`Start ${prepActivity.name} focus session`}
-            tabIndex={-1}
-            className="w-full max-w-lg rounded-3xl border border-slate-200 bg-white p-6 shadow-2xl outline-none dark:border-slate-700 dark:bg-slate-900"
-          >
-            <p className="text-xs font-semibold uppercase tracking-[0.2em] text-blue-600 dark:text-blue-300">
-              Focus session
-            </p>
-            <h2 className="mt-2 text-2xl font-semibold text-slate-900 dark:text-slate-100">
-              {prepActivity.name}
-            </h2>
-            <p className="mt-1 text-sm text-slate-600 dark:text-slate-300">
-              {prepActivity.duration_minutes} minutes · usual time {prepActivity.typical_time}
-            </p>
-
-            <div className="mt-5">
-              <h3 className="text-sm font-medium text-slate-700 dark:text-slate-200">
-                Allowed apps
-              </h3>
-              <div className="mt-2 flex flex-wrap gap-2">
-                {prepActivity.allowed_apps.length > 0 ? (
-                  prepActivity.allowed_apps.map((app) => (
-                    <span
-                      key={app}
-                      className="rounded-full bg-slate-100 px-3 py-1 text-xs font-medium text-slate-700 dark:bg-slate-800 dark:text-slate-200"
-                    >
-                      {app}
-                    </span>
-                  ))
-                ) : (
-                  <span className="text-sm text-slate-500 dark:text-slate-400">None</span>
-                )}
-              </div>
-              <p className="mt-3 text-xs text-slate-500 dark:text-slate-400">
-                {enforcementSupported
-                  ? "Apps outside this list will be closed while the session runs. Save your work before starting."
-                  : "This session will only run a timer; app blocking isn't available on this platform."}
-              </p>
-            </div>
-
-            {prepActivity.allowed_apps.length === 0 && enforcementSupported && (
-              <p className="mt-4 rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-900 dark:border-amber-700 dark:bg-amber-950/40 dark:text-amber-200">
-                No apps are allowed — every visible app will be closed when the session starts.
-              </p>
-            )}
-
-            {sessionError && (
-              <p
-                role="alert"
-                className="mt-4 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-200"
-              >
-                {sessionError}
-              </p>
-            )}
-
-            <div className="mt-6 flex flex-col-reverse gap-3 sm:flex-row sm:justify-end">
-              <button
-                type="button"
-                disabled={isStarting}
-                onClick={() => setPrepActivity(null)}
-                className="inline-flex items-center justify-center rounded-full border border-slate-300 px-4 py-2.5 text-sm font-medium text-slate-700 transition hover:border-slate-400 hover:text-slate-900 disabled:cursor-not-allowed disabled:opacity-60 dark:border-slate-700 dark:text-slate-200 dark:hover:border-slate-600 dark:hover:text-white"
-              >
-                Choose another
-              </button>
-              <button
-                type="button"
-                disabled={isStarting}
-                onClick={() => void handleStartSession(prepActivity)}
-                className="inline-flex items-center justify-center rounded-full bg-blue-600 px-4 py-2.5 text-sm font-medium text-white transition hover:bg-blue-500 disabled:cursor-not-allowed disabled:opacity-60"
-              >
-                {isStarting ? "Starting..." : "Start focus session"}
-              </button>
-            </div>
-          </div>
-        </div>
+        <SessionPrepDialog
+          activity={prepActivity}
+          enforcementSupported={enforcementSupported}
+          isStarting={isStarting}
+          error={sessionError}
+          onClose={() => setPrepActivity(null)}
+          onStart={() => void handleStartSession(prepActivity)}
+          returnFocusRef={prepTriggerRef}
+        />
       )}
 
       {isModalOpen && (

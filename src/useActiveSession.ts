@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { ActiveSession, Activity } from "./Activity";
 
 type EnforcementHealth = {
@@ -16,15 +16,21 @@ export function useActiveSession() {
   const [clock, setClock] = useState(() => Date.now());
   const [sessionError, setSessionError] = useState<string | null>(null);
   const [isStarting, setIsStarting] = useState(false);
+  const sessionRevisionRef = useRef(0);
 
   useEffect(() => {
     let cancelled = false;
+    const revision = sessionRevisionRef.current;
     invoke<ActiveSession | null>("get_active_session")
       .then((session) => {
-        if (!cancelled) setActiveSession(session);
+        if (!cancelled && sessionRevisionRef.current === revision) {
+          setActiveSession(session);
+        }
       })
       .catch((error: unknown) => {
-        if (!cancelled) setSessionError(String(error));
+        if (!cancelled && sessionRevisionRef.current === revision) {
+          setSessionError(String(error));
+        }
       });
     invoke<boolean>("enforcement_supported")
       .then((supported) => {
@@ -58,34 +64,52 @@ export function useActiveSession() {
   const remainingTime = `${Math.floor(remainingSeconds / 60)}:${String(remainingSeconds % 60).padStart(2, "0")}`;
 
   useEffect(() => {
-    if (activeSession && remainingSeconds === 0) {
+    if (!activeSession || remainingSeconds !== 0) return;
+    let cancelled = false;
+    let retryTimer: number | undefined;
+    const refresh = () => {
+      const revision = sessionRevisionRef.current;
       invoke<ActiveSession | null>("get_active_session")
         .then((session) => {
+          if (cancelled || sessionRevisionRef.current !== revision) return;
           setActiveSession(session);
           // Expiry may reveal a successor session started by another window;
           // never carry an outstanding confirmation over to it.
           setIsConfirmingEnd(false);
+          setSessionError(null);
         })
-        .catch(() => {
-          setActiveSession(null);
-          setIsConfirmingEnd(false);
+        .catch((error: unknown) => {
+          if (cancelled || sessionRevisionRef.current !== revision) return;
+          // Keep the running session visible and retry; only a successful
+          // response establishes whether it ended or was replaced.
+          setSessionError(String(error));
+          retryTimer = window.setTimeout(refresh, 2000);
         });
-    }
+    };
+    refresh();
+    return () => {
+      cancelled = true;
+      if (retryTimer !== undefined) window.clearTimeout(retryTimer);
+    };
   }, [activeSession, remainingSeconds]);
 
   const startSession = async (activity: Activity): Promise<boolean> => {
+    const revision = ++sessionRevisionRef.current;
     setSessionError(null);
     setIsStarting(true);
     try {
       const session = await invoke<ActiveSession>("start_session", { activity });
-      setActiveSession(session);
-      setIsConfirmingEnd(false);
+      if (sessionRevisionRef.current === revision) {
+        setActiveSession(session);
+        setIsConfirmingEnd(false);
+      }
       return true;
     } catch (error) {
       // A session may already be running (e.g. started in another window).
       // Refresh and show it instead of surfacing a confusing failure.
       try {
         const current = await invoke<ActiveSession | null>("get_active_session");
+        if (sessionRevisionRef.current !== revision) return false;
         if (current) {
           setActiveSession(current);
           setIsConfirmingEnd(false);
@@ -93,27 +117,35 @@ export function useActiveSession() {
         }
         setSessionError(String(error));
       } catch {
-        setSessionError(String(error));
+        if (sessionRevisionRef.current === revision) {
+          setSessionError(String(error));
+        }
       }
       return false;
     } finally {
-      setIsStarting(false);
+      if (sessionRevisionRef.current === revision) {
+        setIsStarting(false);
+      }
     }
   };
 
   const endSession = async () => {
     if (!activeSession) return;
     const attemptedSessionId = activeSession.session_id;
+    const revision = ++sessionRevisionRef.current;
     setSessionError(null);
     try {
       await invoke("end_session", { sessionId: attemptedSessionId });
-      setActiveSession(null);
-      setIsConfirmingEnd(false);
+      if (sessionRevisionRef.current === revision) {
+        setActiveSession(null);
+        setIsConfirmingEnd(false);
+      }
     } catch (error) {
       // The session may have ended or been replaced in another window.
       // Adopt the actual state and require a fresh confirmation for any successor.
       try {
         const current = await invoke<ActiveSession | null>("get_active_session");
+        if (sessionRevisionRef.current !== revision) return;
         if (!current || current.session_id !== attemptedSessionId) {
           setActiveSession(current);
           setIsConfirmingEnd(false);
@@ -121,7 +153,9 @@ export function useActiveSession() {
         }
         setSessionError(String(error));
       } catch {
-        setSessionError(String(error));
+        if (sessionRevisionRef.current === revision) {
+          setSessionError(String(error));
+        }
       }
     }
   };

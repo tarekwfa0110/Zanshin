@@ -33,13 +33,28 @@ pub fn new_session_id() -> String {
     )
 }
 
-pub fn read_active_session(path: &Path) -> Result<Option<ActiveSession>, String> {
+#[derive(Debug)]
+pub enum ReadActiveSessionError {
+    Invalid(String),
+    Io(String),
+}
+
+impl std::fmt::Display for ReadActiveSessionError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Invalid(error) => write!(formatter, "Active session data is invalid: {error}"),
+            Self::Io(error) => write!(formatter, "Failed to read active session: {error}"),
+        }
+    }
+}
+
+pub fn read_active_session(path: &Path) -> Result<Option<ActiveSession>, ReadActiveSessionError> {
     match fs::read_to_string(path) {
         Ok(contents) => serde_json::from_str(&contents)
             .map(Some)
-            .map_err(|error| format!("Active session data is invalid: {error}")),
+            .map_err(|error| ReadActiveSessionError::Invalid(error.to_string())),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(format!("Failed to read active session: {error}")),
+        Err(error) => Err(ReadActiveSessionError::Io(error.to_string())),
     }
 }
 
@@ -339,7 +354,8 @@ pub fn enforce_allowed_apps(
 #[cfg(test)]
 mod tests {
     use super::{
-        policy_fits_enforcement_transport, read_active_session, write_active_session, ActiveSession,
+        policy_fits_enforcement_transport, read_active_session, write_active_session,
+        ActiveSession, ReadActiveSessionError,
     };
     use crate::activity::Activity;
     use std::{
@@ -381,6 +397,17 @@ mod tests {
 
         write_active_session(&path, None).unwrap();
         assert!(read_active_session(&path).unwrap().is_none());
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn distinguishes_invalid_session_data_from_io_errors() {
+        let path = temp_file();
+        fs::write(&path, b"not json").unwrap();
+        assert!(matches!(
+            read_active_session(&path),
+            Err(ReadActiveSessionError::Invalid(_))
+        ));
         let _ = fs::remove_file(path);
     }
 

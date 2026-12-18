@@ -15,7 +15,7 @@ struct EnforcementHealth {
 use fs2::FileExt;
 use session::{
     enforce_allowed_apps, new_session_id, read_active_session, unix_now, write_active_session,
-    ActiveSession, EnforcementOutcome, PowerShellRunner, RunnerError,
+    ActiveSession, EnforcementOutcome, PowerShellRunner, ReadActiveSessionError, RunnerError,
 };
 use std::{
     collections::HashMap,
@@ -273,7 +273,7 @@ fn get_active_session(
         .map_err(|_| "Session state is unavailable.".to_string())?;
     let _store_lock = acquire_store_lock(&app)?;
     let path = active_session_file(&app)?;
-    let session = read_active_session(&path)?;
+    let session = read_active_session(&path).map_err(|error| error.to_string())?;
     if session
         .as_ref()
         .is_some_and(|active| active.ends_at <= unix_now())
@@ -302,8 +302,15 @@ fn start_session(
     let _store_lock = acquire_store_lock(&app)?;
 
     let path = active_session_file(&app)?;
-    if read_active_session(&path)?.is_some_and(|active| active.ends_at > unix_now()) {
-        return Err("A focus session is already active.".to_string());
+    match read_active_session(&path) {
+        Ok(Some(active)) if active.ends_at > unix_now() => {
+            return Err("A focus session is already active.".to_string());
+        }
+        Ok(_) => {}
+        Err(ReadActiveSessionError::Invalid(error)) => {
+            eprintln!("Ignoring invalid active session file: {error}");
+        }
+        Err(ReadActiveSessionError::Io(error)) => return Err(error.to_string()),
     }
 
     let activities = read_activities(&app)?;
@@ -353,12 +360,17 @@ fn end_session(
     let _store_lock = acquire_store_lock(&app)?;
     let path = active_session_file(&app)?;
 
-    match read_active_session(&path)? {
-        Some(active) if active.session_id == session_id || active.ends_at <= unix_now() => {
+    match read_active_session(&path) {
+        Ok(Some(active)) if active.session_id == session_id || active.ends_at <= unix_now() => {
             write_active_session(&path, None)
         }
-        Some(_) => Err("The active focus session has changed.".to_string()),
-        None => Ok(()),
+        Ok(Some(_)) => Err("The active focus session has changed.".to_string()),
+        Ok(None) => Ok(()),
+        Err(ReadActiveSessionError::Invalid(error)) => {
+            eprintln!("Clearing invalid active session file: {error}");
+            write_active_session(&path, None)
+        }
+        Err(error) => Err(error.to_string()),
     }
 }
 
@@ -457,28 +469,84 @@ fn start_session_monitor(app: AppHandle) {
             let active = {
                 let state = app.state::<FocusSessionLock>();
                 let Ok(_guard) = state.0.lock() else {
+                    set_enforcement_health(
+                        &app,
+                        EnforcementHealth {
+                            session_id: last_session_id.clone(),
+                            healthy: false,
+                            error: Some("Session state is unavailable.".to_string()),
+                        },
+                    );
                     continue;
                 };
-                let Ok(_store_lock) = acquire_store_lock(&app) else {
-                    continue;
+                let _store_lock = match acquire_store_lock(&app) {
+                    Ok(lock) => lock,
+                    Err(error) => {
+                        set_enforcement_health(
+                            &app,
+                            EnforcementHealth {
+                                session_id: last_session_id.clone(),
+                                healthy: false,
+                                error: Some(error),
+                            },
+                        );
+                        continue;
+                    }
                 };
-                let Ok(path) = active_session_file(&app) else {
-                    continue;
+                let path = match active_session_file(&app) {
+                    Ok(path) => path,
+                    Err(error) => {
+                        set_enforcement_health(
+                            &app,
+                            EnforcementHealth {
+                                session_id: last_session_id.clone(),
+                                healthy: false,
+                                error: Some(error),
+                            },
+                        );
+                        continue;
+                    }
                 };
-                let Ok(Some(active)) = read_active_session(&path) else {
-                    pending_processes.clear();
-                    last_session_id = None;
-                    set_enforcement_health(&app, EnforcementHealth::default());
-                    continue;
-                };
-                if active.ends_at <= unix_now() {
-                    let _ = write_active_session(&path, None);
-                    pending_processes.clear();
-                    last_session_id = None;
-                    set_enforcement_health(&app, EnforcementHealth::default());
-                    continue;
+                match read_active_session(&path) {
+                    Ok(Some(active)) => {
+                        if active.ends_at <= unix_now() {
+                            pending_processes.clear();
+                            last_session_id = None;
+                            if let Err(error) = write_active_session(&path, None) {
+                                set_enforcement_health(
+                                    &app,
+                                    EnforcementHealth {
+                                        session_id: Some(active.session_id),
+                                        healthy: false,
+                                        error: Some(error),
+                                    },
+                                );
+                            } else {
+                                set_enforcement_health(&app, EnforcementHealth::default());
+                            }
+                            continue;
+                        }
+                        active
+                    }
+                    Ok(None) => {
+                        pending_processes.clear();
+                        last_session_id = None;
+                        set_enforcement_health(&app, EnforcementHealth::default());
+                        continue;
+                    }
+                    Err(error) => {
+                        pending_processes.clear();
+                        set_enforcement_health(
+                            &app,
+                            EnforcementHealth {
+                                session_id: last_session_id.clone(),
+                                healthy: false,
+                                error: Some(error.to_string()),
+                            },
+                        );
+                        continue;
+                    }
                 }
-                active
             };
 
             if last_session_id.as_deref() != Some(active.session_id.as_str()) {
