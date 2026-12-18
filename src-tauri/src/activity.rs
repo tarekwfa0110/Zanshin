@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Activity {
     pub id: i32,
     pub name: String,
@@ -65,8 +65,39 @@ impl Activity {
 
         normalize_entries(&mut self.allowed_apps);
         normalize_entries(&mut self.allowed_websites);
+        validate_allowed_app_entries(&self.allowed_apps)?;
         Ok(())
     }
+}
+
+pub(crate) fn validate_allowed_app_entries(entries: &[String]) -> Result<(), String> {
+    for entry in entries {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            return Err("Allowed apps cannot contain empty entries.".to_string());
+        }
+        if trimmed != entry {
+            return Err(format!(
+                "Allowed app \"{entry}\" has leading or trailing whitespace."
+            ));
+        }
+        if trimmed
+            .chars()
+            .any(|character| character.is_control() || "<>:\"/\\|?*".contains(character))
+        {
+            return Err(format!(
+                "Allowed app \"{trimmed}\" must be an executable name like zed.exe, not a path."
+            ));
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        let stem = lower.strip_suffix(".exe").unwrap_or(lower.as_str());
+        if stem.trim().is_empty() || matches!(stem, "." | "..") {
+            return Err(format!(
+                "Allowed app \"{trimmed}\" must be an executable name like zed.exe."
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn normalize_entries(entries: &mut Vec<String>) {
@@ -148,5 +179,35 @@ mod tests {
         let activity = input.into_activity(7).unwrap();
         assert_eq!(activity.id, 7);
         assert_eq!(activity.name, "Reading");
+    }
+
+    #[test]
+    fn rejects_allowed_app_paths_and_invalid_names() {
+        for invalid in [
+            r"C:\Windows\notepad.exe",
+            "tools/zed.exe",
+            "zed.exe:stream",
+            "zed?.exe",
+            ".exe",
+            "   ",
+        ] {
+            let mut activity = valid_activity();
+            activity.allowed_apps = vec![invalid.to_string()];
+            if invalid.trim().is_empty() {
+                // Blank entries are dropped by normalization rather than saved.
+                activity.validate().unwrap();
+                assert!(activity.allowed_apps.is_empty());
+            } else {
+                assert!(activity.validate().is_err(), "expected {invalid:?} to fail");
+            }
+        }
+    }
+
+    #[test]
+    fn accepts_plain_executable_names_with_or_without_extension() {
+        let mut activity = valid_activity();
+        activity.allowed_apps = vec!["zed".to_string(), "Code.exe".to_string()];
+        activity.validate().unwrap();
+        assert_eq!(activity.allowed_apps, vec!["zed", "Code.exe"]);
     }
 }

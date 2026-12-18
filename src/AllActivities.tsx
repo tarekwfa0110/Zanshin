@@ -3,6 +3,9 @@ import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import type { Activity } from "./Activity";
 import FormModal from "./FormModal";
+import SessionControls from "./SessionControls";
+import SessionPrepDialog from "./SessionPrepDialog";
+import { useActiveSession } from "./useActiveSession";
 
 export default function AllActivities() {
   const [activities, setActivities] = useState<Activity[]>([]);
@@ -11,7 +14,42 @@ export default function AllActivities() {
   const [actionError, setActionError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [editingActivity, setEditingActivity] = useState<Activity | undefined>();
+  const [prepActivity, setPrepActivity] = useState<Activity | null>(null);
+  const prepTriggerRef = useRef<HTMLButtonElement | null>(null);
   const editRequestRef = useRef(0);
+  const {
+    activeSession,
+    isConfirmingEnd,
+    setIsConfirmingEnd,
+    enforcementSupported,
+    enforcementHealthy,
+    enforcementError,
+    remainingTime,
+    sessionError,
+    isStarting,
+    startSession,
+    endSession,
+  } = useActiveSession();
+
+  const handleStartSession = async (activity: Activity) => {
+    setActionError(null);
+    if (await startSession(activity)) {
+      setPrepActivity(null);
+      return;
+    }
+    // Refresh after a rejection so any changed policy is displayed before retry.
+    try {
+      const latest = await invoke<Activity[]>("get_activities");
+      setActivities(latest);
+      setPrepActivity((current) =>
+        current && current.id === activity.id
+          ? (latest.find((candidate) => candidate.id === activity.id) ?? null)
+          : current,
+      );
+    } catch (error) {
+      setActionError(String(error));
+    }
+  };
 
   useEffect(() => {
     invoke<Activity[]>("get_activities")
@@ -95,10 +133,55 @@ export default function AllActivities() {
           Couldn't load activities: {loadError}
         </p>
       )}
-      {actionError && !editingActivity && (
-        <p role="alert" className="mb-4 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">
-          {actionError}
-        </p>
+      {(actionError || sessionError) && !editingActivity && !prepActivity && (
+        <div
+          role="alert"
+          className="mb-4 space-y-1 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700"
+        >
+          {actionError && <p>{actionError}</p>}
+          {sessionError && <p>{sessionError}</p>}
+        </div>
+      )}
+
+      {activeSession && (
+        <section className="mb-6 rounded-2xl border border-blue-200 bg-blue-50 p-5 dark:border-blue-900/60 dark:bg-blue-950/30" aria-live="polite">
+          <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
+            <div>
+              <p className="text-xs font-semibold uppercase tracking-[0.18em] text-blue-700 dark:text-blue-300">Focus session active</p>
+              <h2 className="mt-1 text-xl font-semibold text-slate-900 dark:text-slate-100">{activeSession.activity.name}</h2>
+              <p className="mt-1 text-sm text-slate-600 dark:text-slate-300">Time remaining: <span className="font-semibold tabular-nums">{remainingTime}</span></p>
+              {enforcementSupported ? (
+                enforcementHealthy ? (
+                  <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                    Allowed apps are enforced until the session ends.
+                  </p>
+                ) : enforcementError ? (
+                  <p
+                    role="alert"
+                    className="mt-1 text-xs font-medium text-amber-700 dark:text-amber-300"
+                  >
+                    App blocking isn&apos;t running: {enforcementError} The timer continues; apps are
+                    not being blocked.
+                  </p>
+                ) : (
+                  <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                    Starting app blocking...
+                  </p>
+                )
+              ) : (
+                <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                  Timer-only session: app blocking isn&apos;t available on this platform.
+                </p>
+              )}
+            </div>
+            <SessionControls
+              isConfirmingEnd={isConfirmingEnd}
+              onRequestEnd={() => setIsConfirmingEnd(true)}
+              onCancelEnd={() => setIsConfirmingEnd(false)}
+              onConfirmEnd={() => void endSession()}
+            />
+          </div>
+        </section>
       )}
 
       {isLoading ? (
@@ -167,7 +250,24 @@ export default function AllActivities() {
                     )}
                   </div>
 
-                  <div className="mt-4 flex gap-2">
+                  <div className="mt-4 flex flex-wrap items-center gap-3">
+                    <button
+                      type="button"
+                      disabled={Boolean(activeSession) || isStarting}
+                      onClick={(event) => {
+                        prepTriggerRef.current = event.currentTarget;
+                        setActionError(null);
+                        setPrepActivity(activity);
+                      }}
+                      className="rounded-full bg-blue-600 px-4 py-2 text-sm font-medium text-white transition hover:bg-blue-500 disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      {activeSession?.activity.id === activity.id ? "Session active" : "Start session"}
+                    </button>
+                    {!activeSession && activity.allowed_apps.length === 0 && (
+                      <span className="text-xs text-amber-700 dark:text-amber-300">No apps allowed during this session</span>
+                    )}
+                  </div>
+                  <div className="mt-3 flex gap-2">
                     <button
                       type="button"
                       onClick={() => {
@@ -194,6 +294,18 @@ export default function AllActivities() {
             </article>
           ))}
         </section>
+      )}
+
+      {prepActivity && (
+        <SessionPrepDialog
+          activity={prepActivity}
+          enforcementSupported={enforcementSupported}
+          isStarting={isStarting}
+          error={[sessionError, actionError].filter(Boolean).join(" ") || null}
+          onClose={() => setPrepActivity(null)}
+          onStart={() => void handleStartSession(prepActivity)}
+          returnFocusRef={prepTriggerRef}
+        />
       )}
 
       {editingActivity && (

@@ -1,0 +1,422 @@
+use crate::activity::Activity;
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::HashMap,
+    fs,
+    path::Path,
+    process::Output,
+    sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ActiveSession {
+    #[serde(default)]
+    pub session_id: String,
+    pub activity: Activity,
+    pub started_at: u64,
+    pub ends_at: u64,
+}
+
+pub fn new_session_id() -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+
+    format!(
+        "{}-{}-{}",
+        std::process::id(),
+        nanos,
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+#[derive(Debug)]
+pub enum ReadActiveSessionError {
+    Invalid(String),
+    Io(String),
+}
+
+impl std::fmt::Display for ReadActiveSessionError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Invalid(error) => write!(formatter, "Active session data is invalid: {error}"),
+            Self::Io(error) => write!(formatter, "Failed to read active session: {error}"),
+        }
+    }
+}
+
+pub fn read_active_session(path: &Path) -> Result<Option<ActiveSession>, ReadActiveSessionError> {
+    match fs::read_to_string(path) {
+        Ok(contents) => serde_json::from_str(&contents)
+            .map(Some)
+            .map_err(|error| ReadActiveSessionError::Invalid(error.to_string())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(ReadActiveSessionError::Io(error.to_string())),
+    }
+}
+
+pub fn write_active_session(path: &Path, session: Option<&ActiveSession>) -> Result<(), String> {
+    let Some(session) = session else {
+        return match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(format!("Failed to clear active session: {error}")),
+        };
+    };
+
+    let bytes = serde_json::to_vec_pretty(session)
+        .map_err(|error| format!("Failed to serialize active session: {error}"))?;
+    crate::write_atomically(path, &bytes)
+}
+
+pub fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut output = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let a = chunk[0] as usize;
+        let b = chunk.get(1).copied().unwrap_or(0) as usize;
+        let c = chunk.get(2).copied().unwrap_or(0) as usize;
+        output.push(TABLE[a >> 2] as char);
+        output.push(TABLE[((a & 0x03) << 4) | (b >> 4)] as char);
+        output.push(if chunk.len() > 1 {
+            TABLE[((b & 0x0f) << 2) | (c >> 6)] as char
+        } else {
+            '='
+        });
+        output.push(if chunk.len() > 2 {
+            TABLE[c & 0x3f] as char
+        } else {
+            '='
+        });
+    }
+    output
+}
+
+fn normalized_allowed_apps(allowed_apps: &[String]) -> Vec<String> {
+    allowed_apps
+        .iter()
+        .map(|entry| {
+            let trimmed = entry.trim().to_lowercase();
+            if trimmed.ends_with(".exe") {
+                trimmed
+            } else {
+                format!("{trimmed}.exe")
+            }
+        })
+        .collect()
+}
+
+fn encoded_allowed_apps(allowed_apps: &[String]) -> String {
+    let allowed_json = serde_json::to_string(&normalized_allowed_apps(allowed_apps))
+        .unwrap_or_else(|_| "[]".to_string());
+    base64_encode(allowed_json.as_bytes())
+}
+
+const MAX_ENFORCEMENT_SCRIPT_LENGTH: usize = 28_000;
+
+// Only visible desktop applications are managed. Services and background
+// processes are deliberately excluded because they cannot receive WM_CLOSE.
+// StartTime identifies a specific process instance so a recycled PID is never
+// mistaken for the process that was classified.
+const LIST_SCRIPT: &str = r#"
+      [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+      $allowed = @((ConvertFrom-Json -InputObject $AllowedJson) | ForEach-Object { ([string]$_).ToLowerInvariant() })
+      $protected = @('explorer.exe','prodblock.exe','zanshin.exe','taskmgr.exe','powershell.exe','pwsh.exe','conhost.exe','windowsterminal.exe','sihost.exe','startmenuexperiencehost.exe','shellexperiencehost.exe','searchhost.exe','textinputhost.exe','lockapp.exe','dwm.exe','winlogon.exe','csrss.exe','services.exe','lsass.exe','smss.exe','system','registry')
+      $items = Get-Process | Where-Object { $_.MainWindowHandle -ne 0 -and $_.Id -ne $PID } | ForEach-Object {
+        try {
+          $created = [long]$_.StartTime.ToFileTimeUtc()
+          [pscustomobject]@{ id = [int]$_.Id; created_at = $created; name = ($_.ProcessName + '.exe').ToLowerInvariant() }
+        } catch { }
+      } | Where-Object { $_ -and $_.name -notin $allowed -and $_.name -notin $protected }
+      ConvertTo-Json -InputObject @($items) -Compress
+    "#;
+
+pub fn scan_script(allowed_apps: &[String]) -> String {
+    format!(
+        "$AllowedJson = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{}')); {}",
+        encoded_allowed_apps(allowed_apps),
+        LIST_SCRIPT
+    )
+}
+
+pub fn policy_fits_enforcement_transport(allowed_apps: &[String]) -> bool {
+    scan_script(allowed_apps).len() <= MAX_ENFORCEMENT_SCRIPT_LENGTH
+}
+
+// Every close/kill helper re-validates the persisted session before acting so
+// an ended, expired, or superseded session cannot still close or kill an app.
+// Exit code 0 means an action may proceed; 10 means the session is no longer
+// the one that authorized this pass.
+#[cfg(windows)]
+const SESSION_GUARD: &str = r#"
+$ErrorActionPreference = 'Stop'
+try {
+  $activeSession = (Get-Content -Raw -LiteralPath $env:ZANSHIN_SESSION_FILE) | ConvertFrom-Json
+  if ($activeSession.session_id -ne $env:ZANSHIN_SESSION_ID) { exit 10 }
+  if ([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() -ge [long]$activeSession.ends_at) { exit 10 }
+} catch { exit 10 }
+"#;
+
+// CloseMainWindow() refuses to act when the main window is disabled by a
+// modal dialog. In that case post WM_CLOSE to an enabled visible top-level
+// window owned by the process (typically the active modal dialog), falling
+// back to any visible top-level window for that process.
+#[cfg(windows)]
+const WINDOW_CLOSE_FALLBACK: &str = r#"
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class ZanshinWindow {
+    public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+    [DllImport("user32.dll")] static extern bool EnumWindows(EnumWindowsProc callback, IntPtr lParam);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hWnd);
+    [DllImport("user32.dll")] static extern bool IsWindowEnabled(IntPtr hWnd);
+    [DllImport("user32.dll", SetLastError = true)] static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+    public static bool RequestClose(uint pid) {
+        IntPtr enabled = IntPtr.Zero;
+        IntPtr visible = IntPtr.Zero;
+        EnumWindows(delegate(IntPtr hWnd, IntPtr lParam) {
+            uint owner;
+            GetWindowThreadProcessId(hWnd, out owner);
+            if (owner != pid || !IsWindowVisible(hWnd)) return true;
+            if (IsWindowEnabled(hWnd)) {
+                enabled = hWnd;
+                return false;
+            }
+            if (visible == IntPtr.Zero) visible = hWnd;
+            return true;
+        }, IntPtr.Zero);
+        IntPtr target = enabled != IntPtr.Zero ? enabled : visible;
+        if (target == IntPtr.Zero) return false;
+        return PostMessage(target, 0x0010, IntPtr.Zero, IntPtr.Zero);
+    }
+}
+'@
+"#;
+
+#[cfg(windows)]
+pub(crate) const ENFORCEMENT_TIMEOUT: Duration = Duration::from_secs(15);
+
+pub enum RunnerError {
+    SessionInactive,
+    Failed(String),
+}
+
+pub enum EnforcementOutcome {
+    Completed,
+    SessionInactive,
+}
+
+pub trait PowerShellRunner {
+    fn run(&mut self, script: &str) -> Result<Output, RunnerError>;
+}
+
+#[cfg(windows)]
+pub(crate) fn wait_with_output_timeout(
+    mut child: std::process::Child,
+    timeout: Duration,
+) -> Option<Output> {
+    let stdout = child.stdout.take()?;
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut reader = std::io::BufReader::new(stdout);
+        let mut buffer = Vec::new();
+        let _ = std::io::Read::read_to_end(&mut reader, &mut buffer);
+        let _ = sender.send(buffer);
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let stdout = receiver.recv_timeout(remaining).ok()?;
+    Some(Output {
+        status,
+        stdout,
+        stderr: Vec::new(),
+    })
+}
+
+#[cfg(windows)]
+pub fn enforce_allowed_apps(
+    allowed_apps: &[String],
+    pending: &mut HashMap<(u32, i64), Instant>,
+    runner: &mut dyn PowerShellRunner,
+) -> Result<EnforcementOutcome, String> {
+    use std::collections::{hash_map::Entry, HashSet};
+
+    #[derive(Deserialize)]
+    struct ProcessInfo {
+        id: u32,
+        created_at: i64,
+        #[serde(rename = "name")]
+        _name: String,
+    }
+
+    let script = scan_script(allowed_apps);
+    let output = match runner.run(&script) {
+        Ok(output) => output,
+        Err(RunnerError::SessionInactive) => return Ok(EnforcementOutcome::SessionInactive),
+        Err(RunnerError::Failed(message)) => return Err(message),
+    };
+    if !output.status.success() {
+        return Err("PowerShell could not scan running apps.".to_string());
+    }
+    let processes: Vec<ProcessInfo> = serde_json::from_slice(&output.stdout)
+        .map_err(|_| "PowerShell returned an invalid app scan.".to_string())?;
+
+    let current: HashSet<(u32, i64)> = processes
+        .iter()
+        .map(|process| (process.id, process.created_at))
+        .collect();
+    pending.retain(|identity, _| current.contains(identity));
+
+    for process in processes {
+        match pending.entry((process.id, process.created_at)) {
+            Entry::Vacant(entry) => {
+                let close_script = format!(
+                    "{guard}\ntry {{ $p = Get-Process -Id {pid} -ErrorAction Stop; if ($p.MainWindowHandle -eq 0) {{ exit 1 }}; if ($p.StartTime.ToFileTimeUtc() -ne {created}) {{ exit 1 }}; if ($p.CloseMainWindow()) {{ exit 0 }}; $p.Refresh(); if ($p.HasExited -or $p.MainWindowHandle -eq 0) {{ exit 1 }}; {fallback}\nif ([ZanshinWindow]::RequestClose({pid})) {{ exit 0 }}; exit 1 }} catch {{ exit 1 }}",
+                    guard = SESSION_GUARD,
+                    fallback = WINDOW_CLOSE_FALLBACK,
+                    pid = process.id,
+                    created = process.created_at
+                );
+                match runner.run(&close_script) {
+                    Ok(output) if output.status.success() => {
+                        entry.insert(Instant::now());
+                    }
+                    Err(RunnerError::SessionInactive) => {
+                        return Ok(EnforcementOutcome::SessionInactive);
+                    }
+                    Err(RunnerError::Failed(message)) => return Err(message),
+                    Ok(_) => {}
+                }
+            }
+            Entry::Occupied(entry) => {
+                if entry.get().elapsed() >= Duration::from_secs(30) {
+                    // The same process instance is still a visible, disallowed
+                    // desktop app after its 30-second grace period. PID and
+                    // creation time are numeric and never interpolated from
+                    // user input.
+                    let kill_script = format!(
+                        "{guard}\ntry {{ $p = Get-Process -Id {pid} -ErrorAction Stop; if ($p.StartTime.ToFileTimeUtc() -ne {created}) {{ exit 0 }}; if ($p.MainWindowHandle -eq 0) {{ exit 0 }}; Stop-Process -Id {pid} -Force -ErrorAction Stop; exit 0 }} catch {{ exit 0 }}",
+                        guard = SESSION_GUARD,
+                        pid = process.id,
+                        created = process.created_at
+                    );
+                    match runner.run(&kill_script) {
+                        Ok(_) => {}
+                        Err(RunnerError::SessionInactive) => {
+                            return Ok(EnforcementOutcome::SessionInactive);
+                        }
+                        Err(RunnerError::Failed(message)) => return Err(message),
+                    }
+                    entry.remove();
+                }
+            }
+        }
+    }
+
+    Ok(EnforcementOutcome::Completed)
+}
+
+#[cfg(not(windows))]
+pub fn enforce_allowed_apps(
+    _allowed_apps: &[String],
+    _pending: &mut HashMap<(u32, i64), Instant>,
+    _runner: &mut dyn PowerShellRunner,
+) -> Result<EnforcementOutcome, String> {
+    Ok(EnforcementOutcome::Completed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        policy_fits_enforcement_transport, read_active_session, write_active_session,
+        ActiveSession, ReadActiveSessionError,
+    };
+    use crate::activity::Activity;
+    use std::{
+        env, fs,
+        time::{SystemTime, UNIX_EPOCH},
+    };
+
+    fn temp_file() -> std::path::PathBuf {
+        let id = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        env::temp_dir().join(format!("zanshin-session-{id}.json"))
+    }
+
+    #[test]
+    fn persists_and_restores_session_snapshot() {
+        let path = temp_file();
+        let session = ActiveSession {
+            session_id: "session-1".into(),
+            activity: Activity {
+                id: 9,
+                name: "Study".into(),
+                typical_time: "09:00".into(),
+                duration_minutes: 60,
+                allowed_apps: vec!["zed.exe".into()],
+                allowed_websites: vec![],
+            },
+            started_at: 100,
+            ends_at: 3700,
+        };
+
+        write_active_session(&path, Some(&session)).unwrap();
+        let restored = read_active_session(&path).unwrap().unwrap();
+        assert_eq!(restored.session_id, "session-1");
+        assert_eq!(restored.activity.id, 9);
+        assert_eq!(restored.started_at, 100);
+        assert_eq!(restored.ends_at, 3700);
+
+        write_active_session(&path, None).unwrap();
+        assert!(read_active_session(&path).unwrap().is_none());
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn distinguishes_invalid_session_data_from_io_errors() {
+        let path = temp_file();
+        fs::write(&path, b"not json").unwrap();
+        assert!(matches!(
+            read_active_session(&path),
+            Err(ReadActiveSessionError::Invalid(_))
+        ));
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn rejects_policies_too_large_for_the_command_line() {
+        let small = vec!["zed.exe".to_string()];
+        assert!(policy_fits_enforcement_transport(&small));
+
+        let oversized = vec!["a".repeat(40_000)];
+        assert!(!policy_fits_enforcement_transport(&oversized));
+    }
+}

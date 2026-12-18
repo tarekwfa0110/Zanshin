@@ -1,6 +1,26 @@
 mod activity;
+mod session;
 use activity::{Activity, ActivityInput};
+struct ActivityStorageLock(Mutex<()>);
+struct FocusSessionLock(Mutex<()>);
+struct EnforcementHealthState(Mutex<EnforcementHealth>);
+
+#[derive(Clone, Default, serde::Serialize)]
+struct EnforcementHealth {
+    session_id: Option<String>,
+    healthy: bool,
+    error: Option<String>,
+}
+
 use fs2::FileExt;
+use session::{
+    enforce_allowed_apps, new_session_id, read_active_session, unix_now, write_active_session,
+    ActiveSession, EnforcementOutcome, PowerShellRunner, ReadActiveSessionError, RunnerError,
+};
+use std::{
+    collections::HashMap,
+    time::{Duration, Instant},
+};
 use std::{
     fs::{self, File, OpenOptions},
     io::Write,
@@ -83,7 +103,7 @@ fn temporary_path(path: &Path) -> PathBuf {
     ))
 }
 
-fn write_atomically(path: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn write_atomically(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let temporary = temporary_path(path);
 
     let result = (|| {
@@ -142,9 +162,10 @@ fn write_last_id(app: &AppHandle, id: i32) -> Result<(), String> {
 #[tauri::command]
 fn get_activities(
     app: AppHandle,
-    storage_lock: State<'_, Mutex<()>>,
+    storage_lock: State<'_, ActivityStorageLock>,
 ) -> Result<Vec<Activity>, String> {
     let _guard = storage_lock
+        .0
         .lock()
         .map_err(|_| "Activity storage is unavailable.".to_string())?;
     let _store_lock = acquire_store_lock(&app)?;
@@ -156,9 +177,10 @@ fn get_activities(
 fn add_activity(
     activity: ActivityInput,
     app: AppHandle,
-    storage_lock: State<'_, Mutex<()>>,
+    storage_lock: State<'_, ActivityStorageLock>,
 ) -> Result<Activity, String> {
     let _guard = storage_lock
+        .0
         .lock()
         .map_err(|_| "Activity storage is unavailable.".to_string())?;
     let _store_lock = acquire_store_lock(&app)?;
@@ -188,9 +210,10 @@ fn add_activity(
 fn delete_activity(
     id: i32,
     app: AppHandle,
-    storage_lock: State<'_, Mutex<()>>,
+    storage_lock: State<'_, ActivityStorageLock>,
 ) -> Result<(), String> {
     let _guard = storage_lock
+        .0
         .lock()
         .map_err(|_| "Activity storage is unavailable.".to_string())?;
     let _store_lock = acquire_store_lock(&app)?;
@@ -211,9 +234,10 @@ fn update_activity(
     id: i32,
     mut activity: Activity,
     app: AppHandle,
-    storage_lock: State<'_, Mutex<()>>,
+    storage_lock: State<'_, ActivityStorageLock>,
 ) -> Result<Activity, String> {
     let _guard = storage_lock
+        .0
         .lock()
         .map_err(|_| "Activity storage is unavailable.".to_string())?;
     let _store_lock = acquire_store_lock(&app)?;
@@ -234,16 +258,379 @@ fn update_activity(
     Ok(activity)
 }
 
+fn active_session_file(app: &AppHandle) -> Result<PathBuf, String> {
+    Ok(app_data_dir(app)?.join("active_session.json"))
+}
+
+#[tauri::command]
+fn get_active_session(
+    app: AppHandle,
+    session_lock: State<'_, FocusSessionLock>,
+) -> Result<Option<ActiveSession>, String> {
+    let _guard = session_lock
+        .0
+        .lock()
+        .map_err(|_| "Session state is unavailable.".to_string())?;
+    let _store_lock = acquire_store_lock(&app)?;
+    let path = active_session_file(&app)?;
+    let session = read_active_session(&path).map_err(|error| error.to_string())?;
+    if session
+        .as_ref()
+        .is_some_and(|active| active.ends_at <= unix_now())
+    {
+        write_active_session(&path, None)?;
+        return Ok(None);
+    }
+    Ok(session)
+}
+
+#[tauri::command]
+fn start_session(
+    activity: Activity,
+    app: AppHandle,
+    storage_lock: State<'_, ActivityStorageLock>,
+    session_lock: State<'_, FocusSessionLock>,
+) -> Result<ActiveSession, String> {
+    let _session_guard = session_lock
+        .0
+        .lock()
+        .map_err(|_| "Session state is unavailable.".to_string())?;
+    let _storage_guard = storage_lock
+        .0
+        .lock()
+        .map_err(|_| "Activity storage is unavailable.".to_string())?;
+    let _store_lock = acquire_store_lock(&app)?;
+
+    let path = active_session_file(&app)?;
+    match read_active_session(&path) {
+        Ok(Some(active)) if active.ends_at > unix_now() => {
+            return Err("A focus session is already active.".to_string());
+        }
+        Ok(_) => {}
+        Err(ReadActiveSessionError::Invalid(error)) => {
+            eprintln!("Ignoring invalid active session file: {error}");
+        }
+        Err(ReadActiveSessionError::Io(error)) => return Err(error.to_string()),
+    }
+
+    let activities = read_activities(&app)?;
+    let stored_activity = activities
+        .into_iter()
+        .find(|existing| existing.id == activity.id)
+        .ok_or_else(|| "Activity not found.".to_string())?;
+    if stored_activity != activity {
+        return Err(
+            "This activity changed in another window. Review the refreshed details and try again."
+                .to_string(),
+        );
+    }
+    activity::validate_allowed_app_entries(&stored_activity.allowed_apps)?;
+
+    #[cfg(windows)]
+    if !session::policy_fits_enforcement_transport(&stored_activity.allowed_apps) {
+        return Err("Allowed apps list is too large to enforce on Windows.".to_string());
+    }
+
+    let started_at = unix_now();
+    let duration = u64::from(stored_activity.duration_minutes)
+        .checked_mul(60)
+        .ok_or_else(|| "Session duration is too long.".to_string())?;
+    let session = ActiveSession {
+        session_id: new_session_id(),
+        activity: stored_activity,
+        started_at,
+        ends_at: started_at
+            .checked_add(duration)
+            .ok_or_else(|| "Session end time is out of range.".to_string())?,
+    };
+    write_active_session(&path, Some(&session))?;
+    Ok(session)
+}
+
+#[tauri::command]
+fn end_session(
+    session_id: String,
+    app: AppHandle,
+    session_lock: State<'_, FocusSessionLock>,
+) -> Result<(), String> {
+    let _guard = session_lock
+        .0
+        .lock()
+        .map_err(|_| "Session state is unavailable.".to_string())?;
+    let _store_lock = acquire_store_lock(&app)?;
+    let path = active_session_file(&app)?;
+
+    match read_active_session(&path) {
+        Ok(Some(active)) if active.session_id == session_id || active.ends_at <= unix_now() => {
+            write_active_session(&path, None)
+        }
+        Ok(Some(_)) => Err("The active focus session has changed.".to_string()),
+        Ok(None) => Ok(()),
+        Err(ReadActiveSessionError::Invalid(error)) => {
+            eprintln!("Clearing invalid active session file: {error}");
+            write_active_session(&path, None)
+        }
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+#[tauri::command]
+fn enforcement_supported() -> bool {
+    cfg!(windows)
+}
+
+#[tauri::command]
+fn get_enforcement_health(
+    health: State<'_, EnforcementHealthState>,
+) -> Result<EnforcementHealth, String> {
+    let status = health
+        .0
+        .lock()
+        .map(|status| status.clone())
+        .map_err(|_| "Enforcement status is unavailable.".to_string())?;
+    Ok(status)
+}
+
+fn set_enforcement_health(app: &AppHandle, health: EnforcementHealth) {
+    let state = app.state::<EnforcementHealthState>();
+    if let Ok(mut status) = state.0.lock() {
+        *status = health;
+    };
+}
+
+struct SessionEnforcementRunner<'a> {
+    app: &'a AppHandle,
+    session_id: &'a str,
+}
+
+impl PowerShellRunner for SessionEnforcementRunner<'_> {
+    fn run(&mut self, script: &str) -> Result<std::process::Output, RunnerError> {
+        let store_lock = acquire_store_lock(self.app).map_err(|error| {
+            RunnerError::Failed(format!("Could not lock session store: {error}"))
+        })?;
+        let path = active_session_file(self.app).map_err(|error| {
+            RunnerError::Failed(format!("Could not locate session file: {error}"))
+        })?;
+        let active = read_active_session(&path)
+            .map_err(|error| {
+                RunnerError::Failed(format!("Could not read active session: {error}"))
+            })?
+            .ok_or(RunnerError::SessionInactive)?;
+        if active.session_id != self.session_id || active.ends_at <= unix_now() {
+            return Err(RunnerError::SessionInactive);
+        }
+
+        #[cfg(windows)]
+        {
+            use std::{
+                os::windows::process::CommandExt,
+                process::{Command, Stdio},
+            };
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+            let mut command = Command::new("powershell.exe");
+            command
+                .args(["-NoProfile", "-NonInteractive", "-Command", script])
+                .env("ZANSHIN_SESSION_FILE", &path)
+                .env("ZANSHIN_SESSION_ID", self.session_id)
+                .creation_flags(CREATE_NO_WINDOW)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null());
+
+            // Spawn while holding the store lock so that once end_session
+            // returns, no helper authorized by the ended session can start.
+            // The lock is released before waiting for PowerShell to finish.
+            let child = command.spawn().map_err(|error| {
+                RunnerError::Failed(format!("PowerShell is unavailable: {error}"))
+            })?;
+            drop(store_lock);
+            session::wait_with_output_timeout(child, session::ENFORCEMENT_TIMEOUT)
+                .ok_or_else(|| RunnerError::Failed("PowerShell enforcement timed out.".to_string()))
+        }
+
+        #[cfg(not(windows))]
+        {
+            let _ = (script, store_lock);
+            Err(RunnerError::SessionInactive)
+        }
+    }
+}
+
+fn start_session_monitor(app: AppHandle) {
+    std::thread::spawn(move || {
+        let mut pending_processes: HashMap<(u32, i64), Instant> = HashMap::new();
+        let mut last_session_id: Option<String> = None;
+        loop {
+            std::thread::sleep(Duration::from_secs(2));
+
+            // Only hold the session lock while reading or updating the persisted
+            // session; enforcement shells out to PowerShell and can take seconds.
+            let active = {
+                let state = app.state::<FocusSessionLock>();
+                let Ok(_guard) = state.0.lock() else {
+                    set_enforcement_health(
+                        &app,
+                        EnforcementHealth {
+                            session_id: last_session_id.clone(),
+                            healthy: false,
+                            error: Some("Session state is unavailable.".to_string()),
+                        },
+                    );
+                    continue;
+                };
+                let _store_lock = match acquire_store_lock(&app) {
+                    Ok(lock) => lock,
+                    Err(error) => {
+                        set_enforcement_health(
+                            &app,
+                            EnforcementHealth {
+                                session_id: last_session_id.clone(),
+                                healthy: false,
+                                error: Some(error),
+                            },
+                        );
+                        continue;
+                    }
+                };
+                let path = match active_session_file(&app) {
+                    Ok(path) => path,
+                    Err(error) => {
+                        set_enforcement_health(
+                            &app,
+                            EnforcementHealth {
+                                session_id: last_session_id.clone(),
+                                healthy: false,
+                                error: Some(error),
+                            },
+                        );
+                        continue;
+                    }
+                };
+                match read_active_session(&path) {
+                    Ok(Some(active)) => {
+                        if active.ends_at <= unix_now() {
+                            pending_processes.clear();
+                            last_session_id = None;
+                            if let Err(error) = write_active_session(&path, None) {
+                                set_enforcement_health(
+                                    &app,
+                                    EnforcementHealth {
+                                        session_id: Some(active.session_id),
+                                        healthy: false,
+                                        error: Some(error),
+                                    },
+                                );
+                            } else {
+                                set_enforcement_health(&app, EnforcementHealth::default());
+                            }
+                            continue;
+                        }
+                        active
+                    }
+                    Ok(None) => {
+                        pending_processes.clear();
+                        last_session_id = None;
+                        set_enforcement_health(&app, EnforcementHealth::default());
+                        continue;
+                    }
+                    Err(error) => {
+                        pending_processes.clear();
+                        set_enforcement_health(
+                            &app,
+                            EnforcementHealth {
+                                session_id: last_session_id.clone(),
+                                healthy: false,
+                                error: Some(error.to_string()),
+                            },
+                        );
+                        continue;
+                    }
+                }
+            };
+
+            if last_session_id.as_deref() != Some(active.session_id.as_str()) {
+                pending_processes.clear();
+                last_session_id = Some(active.session_id.clone());
+                set_enforcement_health(
+                    &app,
+                    EnforcementHealth {
+                        session_id: Some(active.session_id.clone()),
+                        healthy: false,
+                        error: None,
+                    },
+                );
+            }
+
+            if let Err(error) =
+                activity::validate_allowed_app_entries(&active.activity.allowed_apps)
+            {
+                set_enforcement_health(
+                    &app,
+                    EnforcementHealth {
+                        session_id: Some(active.session_id.clone()),
+                        healthy: false,
+                        error: Some(error),
+                    },
+                );
+                continue;
+            }
+
+            let mut runner = SessionEnforcementRunner {
+                app: &app,
+                session_id: &active.session_id,
+            };
+            let outcome = enforce_allowed_apps(
+                &active.activity.allowed_apps,
+                &mut pending_processes,
+                &mut runner,
+            );
+            match outcome {
+                Ok(EnforcementOutcome::Completed) => set_enforcement_health(
+                    &app,
+                    EnforcementHealth {
+                        session_id: Some(active.session_id),
+                        healthy: true,
+                        error: None,
+                    },
+                ),
+                Ok(EnforcementOutcome::SessionInactive) => {}
+                Err(error) => set_enforcement_health(
+                    &app,
+                    EnforcementHealth {
+                        session_id: Some(active.session_id),
+                        healthy: false,
+                        error: Some(error),
+                    },
+                ),
+            }
+        }
+    });
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
-        .manage(Mutex::new(()))
+        .manage(ActivityStorageLock(Mutex::new(())))
+        .manage(FocusSessionLock(Mutex::new(())))
+        .manage(EnforcementHealthState(Mutex::new(
+            EnforcementHealth::default(),
+        )))
+        .setup(|app| {
+            start_session_monitor(app.handle().clone());
+            Ok(())
+        })
         .plugin(tauri_plugin_opener::init())
         .invoke_handler(tauri::generate_handler![
             get_activities,
             add_activity,
             delete_activity,
-            update_activity
+            update_activity,
+            get_active_session,
+            start_session,
+            end_session,
+            enforcement_supported,
+            get_enforcement_health
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
