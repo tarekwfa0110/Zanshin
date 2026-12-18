@@ -19,12 +19,25 @@ export default function AllActivities() {
     isConfirmingEnd,
     setIsConfirmingEnd,
     enforcementSupported,
+    enforcementHealthy,
+    enforcementError,
     remainingTime,
     sessionError,
     isStarting,
     startSession,
     endSession,
   } = useActiveSession();
+
+  const handleStartSession = async (activity: Activity) => {
+    if (await startSession(activity)) return;
+    // Refresh after a rejection so any changed policy is displayed before retry.
+    try {
+      const latest = await invoke<Activity[]>("get_activities");
+      setActivities(latest);
+    } catch (error) {
+      setActionError(String(error));
+    }
+  };
 
   useEffect(() => {
     invoke<Activity[]>("get_activities")
@@ -121,11 +134,29 @@ export default function AllActivities() {
               <p className="text-xs font-semibold uppercase tracking-[0.18em] text-blue-700 dark:text-blue-300">Focus session active</p>
               <h2 className="mt-1 text-xl font-semibold text-slate-900 dark:text-slate-100">{activeSession.activity.name}</h2>
               <p className="mt-1 text-sm text-slate-600 dark:text-slate-300">Time remaining: <span className="font-semibold tabular-nums">{remainingTime}</span></p>
-              <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                {enforcementSupported
-                  ? "Allowed apps are enforced until the session ends."
-                  : "Timer-only session: app blocking isn't available on this platform."}
-              </p>
+              {enforcementSupported ? (
+                enforcementHealthy ? (
+                  <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                    Allowed apps are enforced until the session ends.
+                  </p>
+                ) : enforcementError ? (
+                  <p
+                    role="alert"
+                    className="mt-1 text-xs font-medium text-amber-700 dark:text-amber-300"
+                  >
+                    App blocking isn&apos;t running: {enforcementError} The timer continues; apps are
+                    not being blocked.
+                  </p>
+                ) : (
+                  <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                    Starting app blocking...
+                  </p>
+                )
+              ) : (
+                <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                  Timer-only session: app blocking isn&apos;t available on this platform.
+                </p>
+              )}
             </div>
             <SessionControls
               isConfirmingEnd={isConfirmingEnd}
@@ -207,7 +238,7 @@ export default function AllActivities() {
                     <button
                       type="button"
                       disabled={Boolean(activeSession) || isStarting}
-                      onClick={() => void startSession(activity.id)}
+                      onClick={() => void handleStartSession(activity)}
                       className="rounded-full bg-blue-600 px-4 py-2 text-sm font-medium text-white transition hover:bg-blue-500 disabled:cursor-not-allowed disabled:opacity-50"
                     >
                       {activeSession?.activity.id === activity.id ? "Session active" : "Start session"}

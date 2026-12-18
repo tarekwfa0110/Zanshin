@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import "./App.css";
 import FormModal from "./FormModal";
@@ -6,6 +6,13 @@ import type { Activity } from "./Activity";
 import { Link } from "react-router-dom";
 import SessionControls from "./SessionControls";
 import { useActiveSession } from "./useActiveSession";
+
+const FOCUSABLE_SELECTOR =
+  'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
+function getFocusableElements(container: HTMLElement) {
+  return Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR));
+}
 
 function parseTypicalTimeToMinutes(value: string) {
   const [hoursText, minutesText] = value.split(":");
@@ -48,11 +55,15 @@ function App() {
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [prepActivity, setPrepActivity] = useState<Activity | null>(null);
+  const prepDialogRef = useRef<HTMLDivElement>(null);
+  const prepTriggerRef = useRef<HTMLButtonElement | null>(null);
   const {
     activeSession,
     isConfirmingEnd,
     setIsConfirmingEnd,
     enforcementSupported,
+    enforcementHealthy,
+    enforcementError,
     remainingSeconds,
     remainingTime,
     sessionError,
@@ -60,6 +71,19 @@ function App() {
     startSession,
     endSession,
   } = useActiveSession();
+
+  const isPrepOpen = prepActivity !== null;
+
+  useEffect(() => {
+    if (!isPrepOpen) return;
+    const dialog = prepDialogRef.current;
+    if (!dialog) return;
+    dialog.focus();
+    const trigger = prepTriggerRef.current;
+    return () => {
+      if (trigger?.isConnected) trigger.focus();
+    };
+  }, [isPrepOpen]);
 
   useEffect(() => {
     invoke<Activity[]>("get_activities")
@@ -91,8 +115,22 @@ function App() {
   };
 
   const handleStartSession = async (activity: Activity) => {
-    if (await startSession(activity.id)) {
+    if (await startSession(activity)) {
       setPrepActivity(null);
+      return;
+    }
+    // The activity may have changed or been deleted in another window.
+    // Refresh so the user explicitly reviews the current details before retrying.
+    try {
+      const latest = await invoke<Activity[]>("get_activities");
+      setActivities(latest);
+      setPrepActivity((current) =>
+        current && current.id === activity.id
+          ? (latest.find((candidate) => candidate.id === activity.id) ?? null)
+          : current,
+      );
+    } catch (error) {
+      setLoadError(String(error));
     }
   };
 
@@ -138,11 +176,29 @@ function App() {
                   style={{ width: `${progressPercent}%` }}
                 />
               </div>
-              <p className="mt-3 text-sm text-slate-600 dark:text-slate-300">
-                {enforcementSupported
-                  ? "Apps outside this activity's allowed list are closed until the session ends."
-                  : "Timer-only session: app blocking isn't available on this platform."}
-              </p>
+              {enforcementSupported ? (
+                enforcementHealthy ? (
+                  <p className="mt-3 text-sm text-slate-600 dark:text-slate-300">
+                    Apps outside this activity&apos;s allowed list are closed until the session ends.
+                  </p>
+                ) : enforcementError ? (
+                  <p
+                    role="alert"
+                    className="mt-3 rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-900 dark:border-amber-700 dark:bg-amber-950/40 dark:text-amber-200"
+                  >
+                    App blocking isn&apos;t running: {enforcementError} The timer continues; apps are
+                    not being blocked.
+                  </p>
+                ) : (
+                  <p className="mt-3 text-sm text-slate-600 dark:text-slate-300">
+                    Starting app blocking...
+                  </p>
+                )
+              ) : (
+                <p className="mt-3 text-sm text-slate-600 dark:text-slate-300">
+                  Timer-only session: app blocking isn&apos;t available on this platform.
+                </p>
+              )}
               <div className="mt-4 flex flex-wrap gap-2">
                 {activeSession.activity.allowed_apps.length > 0 ? (
                   activeSession.activity.allowed_apps.map((app) => (
@@ -209,7 +265,10 @@ function App() {
                 <button
                   key={activity.id}
                   type="button"
-                  onClick={() => setPrepActivity(activity)}
+                  onClick={(event) => {
+                    prepTriggerRef.current = event.currentTarget;
+                    setPrepActivity(activity);
+                  }}
                   className="group flex flex-col items-start rounded-2xl border border-slate-200 bg-white p-6 text-left shadow-sm transition hover:-translate-y-0.5 hover:border-blue-400 hover:shadow-md focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 dark:border-slate-700 dark:bg-slate-900 dark:hover:border-blue-500"
                 >
                   <div className="flex w-full items-start justify-between gap-3">
@@ -296,15 +355,41 @@ function App() {
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 px-4 py-6 backdrop-blur-sm"
           onKeyDown={(event) => {
-            if (event.key === "Escape" && !isStarting) setPrepActivity(null);
+            if (event.key === "Escape" && !isStarting) {
+              setPrepActivity(null);
+              return;
+            }
+            if (event.key !== "Tab") return;
+            const dialog = prepDialogRef.current;
+            if (!dialog) return;
+            const focusable = getFocusableElements(dialog);
+            if (focusable.length === 0) {
+              event.preventDefault();
+              dialog.focus();
+              return;
+            }
+            const first = focusable[0];
+            const last = focusable[focusable.length - 1];
+            const active = document.activeElement;
+            if (event.shiftKey) {
+              if (active === first || active === dialog || !dialog.contains(active)) {
+                event.preventDefault();
+                last.focus();
+              }
+            } else if (active === dialog || active === last || !dialog.contains(active)) {
+              event.preventDefault();
+              first.focus();
+            }
           }}
           tabIndex={-1}
         >
           <div
+            ref={prepDialogRef}
             role="dialog"
             aria-modal="true"
             aria-label={`Start ${prepActivity.name} focus session`}
-            className="w-full max-w-lg rounded-3xl border border-slate-200 bg-white p-6 shadow-2xl dark:border-slate-700 dark:bg-slate-900"
+            tabIndex={-1}
+            className="w-full max-w-lg rounded-3xl border border-slate-200 bg-white p-6 shadow-2xl outline-none dark:border-slate-700 dark:bg-slate-900"
           >
             <p className="text-xs font-semibold uppercase tracking-[0.2em] text-blue-600 dark:text-blue-300">
               Focus session

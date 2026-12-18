@@ -1,3 +1,5 @@
+import { useEffect, useRef } from "react";
+
 type SessionControlsProps = {
   isConfirmingEnd: boolean;
   onRequestEnd: () => void;
@@ -11,6 +13,20 @@ export default function SessionControls({
   onCancelEnd,
   onConfirmEnd,
 }: SessionControlsProps) {
+  const cancelButtonRef = useRef<HTMLButtonElement>(null);
+  const endEarlyButtonRef = useRef<HTMLButtonElement>(null);
+  const restoreEndEarlyFocusRef = useRef(false);
+
+  useEffect(() => {
+    if (isConfirmingEnd) {
+      restoreEndEarlyFocusRef.current = false;
+      cancelButtonRef.current?.focus();
+    } else if (restoreEndEarlyFocusRef.current) {
+      restoreEndEarlyFocusRef.current = false;
+      endEarlyButtonRef.current?.focus();
+    }
+  }, [isConfirmingEnd]);
+
   return (
     <div className="flex flex-col items-end gap-2">
       {isConfirmingEnd && (
@@ -28,8 +44,12 @@ export default function SessionControls({
             Confirm end
           </button>
           <button
+            ref={cancelButtonRef}
             type="button"
-            onClick={onCancelEnd}
+            onClick={() => {
+              restoreEndEarlyFocusRef.current = true;
+              onCancelEnd();
+            }}
             className="rounded-full border border-amber-400 px-3 py-1.5 text-xs font-medium transition hover:bg-amber-100 dark:hover:bg-amber-900/40"
           >
             Keep focusing
@@ -39,6 +59,7 @@ export default function SessionControls({
       <div className="flex flex-wrap gap-2">
         {!isConfirmingEnd && (
           <button
+            ref={endEarlyButtonRef}
             type="button"
             onClick={onRequestEnd}
             className="rounded-full border border-slate-300 px-4 py-2 text-sm font-medium text-slate-700 transition hover:bg-white dark:border-slate-600 dark:text-slate-200 dark:hover:bg-slate-900"

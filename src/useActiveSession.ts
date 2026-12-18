@@ -1,24 +1,55 @@
 import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useState } from "react";
-import type { ActiveSession } from "./Activity";
+import type { ActiveSession, Activity } from "./Activity";
+
+type EnforcementHealth = {
+  session_id: string | null;
+  healthy: boolean;
+  error: string | null;
+};
 
 export function useActiveSession() {
   const [activeSession, setActiveSession] = useState<ActiveSession | null>(null);
   const [isConfirmingEnd, setIsConfirmingEnd] = useState(false);
   const [enforcementSupported, setEnforcementSupported] = useState(true);
+  const [enforcementHealth, setEnforcementHealth] = useState<EnforcementHealth | null>(null);
   const [clock, setClock] = useState(() => Date.now());
   const [sessionError, setSessionError] = useState<string | null>(null);
   const [isStarting, setIsStarting] = useState(false);
 
   useEffect(() => {
+    let cancelled = false;
     invoke<ActiveSession | null>("get_active_session")
-      .then(setActiveSession)
-      .catch((error: unknown) => setSessionError(String(error)));
+      .then((session) => {
+        if (!cancelled) setActiveSession(session);
+      })
+      .catch((error: unknown) => {
+        if (!cancelled) setSessionError(String(error));
+      });
     invoke<boolean>("enforcement_supported")
-      .then(setEnforcementSupported)
-      .catch(() => setEnforcementSupported(false));
+      .then((supported) => {
+        if (!cancelled) setEnforcementSupported(supported);
+      })
+      .catch(() => {
+        if (!cancelled) setEnforcementSupported(false);
+      });
+    const loadHealth = () => {
+      invoke<EnforcementHealth>("get_enforcement_health")
+        .then((health) => {
+          if (!cancelled) setEnforcementHealth(health);
+        })
+        .catch(() => {
+          if (!cancelled) setEnforcementHealth(null);
+        });
+    };
+    loadHealth();
     const timer = window.setInterval(() => setClock(Date.now()), 1000);
-    return () => window.clearInterval(timer);
+    const healthTimer = window.setInterval(loadHealth, 2000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+      window.clearInterval(healthTimer);
+    };
   }, []);
 
   const remainingSeconds = activeSession
@@ -31,7 +62,9 @@ export function useActiveSession() {
       invoke<ActiveSession | null>("get_active_session")
         .then((session) => {
           setActiveSession(session);
-          if (!session) setIsConfirmingEnd(false);
+          // Expiry may reveal a successor session started by another window;
+          // never carry an outstanding confirmation over to it.
+          setIsConfirmingEnd(false);
         })
         .catch(() => {
           setActiveSession(null);
@@ -40,11 +73,11 @@ export function useActiveSession() {
     }
   }, [activeSession, remainingSeconds]);
 
-  const startSession = async (activityId: number): Promise<boolean> => {
+  const startSession = async (activity: Activity): Promise<boolean> => {
     setSessionError(null);
     setIsStarting(true);
     try {
-      const session = await invoke<ActiveSession>("start_session", { activityId });
+      const session = await invoke<ActiveSession>("start_session", { activity });
       setActiveSession(session);
       setIsConfirmingEnd(false);
       return true;
@@ -70,21 +103,43 @@ export function useActiveSession() {
 
   const endSession = async () => {
     if (!activeSession) return;
+    const attemptedSessionId = activeSession.session_id;
     setSessionError(null);
     try {
-      await invoke("end_session", { sessionId: activeSession.session_id });
+      await invoke("end_session", { sessionId: attemptedSessionId });
       setActiveSession(null);
       setIsConfirmingEnd(false);
     } catch (error) {
-      setSessionError(String(error));
+      // The session may have ended or been replaced in another window.
+      // Adopt the actual state and require a fresh confirmation for any successor.
+      try {
+        const current = await invoke<ActiveSession | null>("get_active_session");
+        if (!current || current.session_id !== attemptedSessionId) {
+          setActiveSession(current);
+          setIsConfirmingEnd(false);
+          return;
+        }
+        setSessionError(String(error));
+      } catch {
+        setSessionError(String(error));
+      }
     }
   };
+
+  const healthForActiveSession =
+    activeSession && enforcementHealth?.session_id === activeSession.session_id
+      ? enforcementHealth
+      : null;
+  const enforcementHealthy = healthForActiveSession?.healthy === true;
+  const enforcementError = healthForActiveSession?.error ?? null;
 
   return {
     activeSession,
     isConfirmingEnd,
     setIsConfirmingEnd,
     enforcementSupported,
+    enforcementHealthy,
+    enforcementError,
     remainingSeconds,
     remainingTime,
     sessionError,

@@ -152,8 +152,96 @@ try {
 } catch { exit 10 }
 "#;
 
+// CloseMainWindow() refuses to act when the main window is disabled by a
+// modal dialog. In that case post WM_CLOSE to an enabled visible top-level
+// window owned by the process (typically the active modal dialog), falling
+// back to any visible top-level window for that process.
+#[cfg(windows)]
+const WINDOW_CLOSE_FALLBACK: &str = r#"
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class ZanshinWindow {
+    public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+    [DllImport("user32.dll")] static extern bool EnumWindows(EnumWindowsProc callback, IntPtr lParam);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hWnd);
+    [DllImport("user32.dll")] static extern bool IsWindowEnabled(IntPtr hWnd);
+    [DllImport("user32.dll", SetLastError = true)] static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
+    public static bool RequestClose(uint pid) {
+        IntPtr enabled = IntPtr.Zero;
+        IntPtr visible = IntPtr.Zero;
+        EnumWindows(delegate(IntPtr hWnd, IntPtr lParam) {
+            uint owner;
+            GetWindowThreadProcessId(hWnd, out owner);
+            if (owner != pid || !IsWindowVisible(hWnd)) return true;
+            if (IsWindowEnabled(hWnd)) {
+                enabled = hWnd;
+                return false;
+            }
+            if (visible == IntPtr.Zero) visible = hWnd;
+            return true;
+        }, IntPtr.Zero);
+        IntPtr target = enabled != IntPtr.Zero ? enabled : visible;
+        if (target == IntPtr.Zero) return false;
+        return PostMessage(target, 0x0010, IntPtr.Zero, IntPtr.Zero);
+    }
+}
+'@
+"#;
+
+#[cfg(windows)]
+pub(crate) const ENFORCEMENT_TIMEOUT: Duration = Duration::from_secs(15);
+
+pub enum RunnerError {
+    SessionInactive,
+    Failed(String),
+}
+
+pub enum EnforcementOutcome {
+    Completed,
+    SessionInactive,
+}
+
 pub trait PowerShellRunner {
-    fn run(&mut self, script: &str) -> Option<Output>;
+    fn run(&mut self, script: &str) -> Result<Output, RunnerError>;
+}
+
+#[cfg(windows)]
+pub(crate) fn wait_with_output_timeout(
+    mut child: std::process::Child,
+    timeout: Duration,
+) -> Option<Output> {
+    let stdout = child.stdout.take()?;
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut reader = std::io::BufReader::new(stdout);
+        let mut buffer = Vec::new();
+        let _ = std::io::Read::read_to_end(&mut reader, &mut buffer);
+        let _ = sender.send(buffer);
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let stdout = receiver.recv_timeout(remaining).ok()?;
+    Some(Output {
+        status,
+        stdout,
+        stderr: Vec::new(),
+    })
 }
 
 #[cfg(windows)]
@@ -161,7 +249,7 @@ pub fn enforce_allowed_apps(
     allowed_apps: &[String],
     pending: &mut HashMap<(u32, i64), Instant>,
     runner: &mut dyn PowerShellRunner,
-) {
+) -> Result<EnforcementOutcome, String> {
     use std::collections::{hash_map::Entry, HashSet};
 
     #[derive(Deserialize)]
@@ -173,16 +261,16 @@ pub fn enforce_allowed_apps(
     }
 
     let script = scan_script(allowed_apps);
-    let Some(output) = runner.run(&script) else {
-        return;
+    let output = match runner.run(&script) {
+        Ok(output) => output,
+        Err(RunnerError::SessionInactive) => return Ok(EnforcementOutcome::SessionInactive),
+        Err(RunnerError::Failed(message)) => return Err(message),
     };
     if !output.status.success() {
-        return;
+        return Err("PowerShell could not scan running apps.".to_string());
     }
-    let processes: Vec<ProcessInfo> = match serde_json::from_slice(&output.stdout) {
-        Ok(processes) => processes,
-        Err(_) => return,
-    };
+    let processes: Vec<ProcessInfo> = serde_json::from_slice(&output.stdout)
+        .map_err(|_| "PowerShell returned an invalid app scan.".to_string())?;
 
     let current: HashSet<(u32, i64)> = processes
         .iter()
@@ -194,15 +282,21 @@ pub fn enforce_allowed_apps(
         match pending.entry((process.id, process.created_at)) {
             Entry::Vacant(entry) => {
                 let close_script = format!(
-                    "{SESSION_GUARD}\ntry {{ $p = Get-Process -Id {pid} -ErrorAction Stop; if ($p.MainWindowHandle -eq 0) {{ exit 1 }}; if ($p.StartTime.ToFileTimeUtc() -ne {created}) {{ exit 1 }}; if ($p.CloseMainWindow()) {{ exit 0 }} else {{ exit 1 }} }} catch {{ exit 1 }}",
+                    "{guard}\ntry {{ $p = Get-Process -Id {pid} -ErrorAction Stop; if ($p.MainWindowHandle -eq 0) {{ exit 1 }}; if ($p.StartTime.ToFileTimeUtc() -ne {created}) {{ exit 1 }}; if ($p.CloseMainWindow()) {{ exit 0 }}; $p.Refresh(); if ($p.HasExited -or $p.MainWindowHandle -eq 0) {{ exit 1 }}; {fallback}\nif ([ZanshinWindow]::RequestClose({pid})) {{ exit 0 }}; exit 1 }} catch {{ exit 1 }}",
+                    guard = SESSION_GUARD,
+                    fallback = WINDOW_CLOSE_FALLBACK,
                     pid = process.id,
                     created = process.created_at
                 );
-                let dispatched = runner
-                    .run(&close_script)
-                    .is_some_and(|output| output.status.success());
-                if dispatched {
-                    entry.insert(Instant::now());
+                match runner.run(&close_script) {
+                    Ok(output) if output.status.success() => {
+                        entry.insert(Instant::now());
+                    }
+                    Err(RunnerError::SessionInactive) => {
+                        return Ok(EnforcementOutcome::SessionInactive);
+                    }
+                    Err(RunnerError::Failed(message)) => return Err(message),
+                    Ok(_) => {}
                 }
             }
             Entry::Occupied(entry) => {
@@ -212,16 +306,25 @@ pub fn enforce_allowed_apps(
                     // creation time are numeric and never interpolated from
                     // user input.
                     let kill_script = format!(
-                        "{SESSION_GUARD}\ntry {{ $p = Get-Process -Id {pid} -ErrorAction Stop; if ($p.StartTime.ToFileTimeUtc() -ne {created}) {{ exit 0 }}; Stop-Process -Id {pid} -Force -ErrorAction Stop; exit 0 }} catch {{ exit 0 }}",
+                        "{guard}\ntry {{ $p = Get-Process -Id {pid} -ErrorAction Stop; if ($p.StartTime.ToFileTimeUtc() -ne {created}) {{ exit 0 }}; if ($p.MainWindowHandle -eq 0) {{ exit 0 }}; Stop-Process -Id {pid} -Force -ErrorAction Stop; exit 0 }} catch {{ exit 0 }}",
+                        guard = SESSION_GUARD,
                         pid = process.id,
                         created = process.created_at
                     );
-                    let _ = runner.run(&kill_script);
+                    match runner.run(&kill_script) {
+                        Ok(_) => {}
+                        Err(RunnerError::SessionInactive) => {
+                            return Ok(EnforcementOutcome::SessionInactive);
+                        }
+                        Err(RunnerError::Failed(message)) => return Err(message),
+                    }
                     entry.remove();
                 }
             }
         }
     }
+
+    Ok(EnforcementOutcome::Completed)
 }
 
 #[cfg(not(windows))]
@@ -229,7 +332,8 @@ pub fn enforce_allowed_apps(
     _allowed_apps: &[String],
     _pending: &mut HashMap<(u32, i64), Instant>,
     _runner: &mut dyn PowerShellRunner,
-) {
+) -> Result<EnforcementOutcome, String> {
+    Ok(EnforcementOutcome::Completed)
 }
 
 #[cfg(test)]
