@@ -1,6 +1,10 @@
 mod activity;
 mod session;
 use activity::{Activity, ActivityInput};
+
+pub fn canonicalize_allowed_websites(entries: &[String]) -> Vec<String> {
+    activity::canonicalize_allowed_websites(entries)
+}
 struct ActivityStorageLock(Mutex<()>);
 struct FocusSessionLock(Mutex<()>);
 struct EnforcementHealthState(Mutex<EnforcementHealth>);
@@ -314,7 +318,7 @@ fn start_session(
     }
 
     let activities = read_activities(&app)?;
-    let stored_activity = activities
+    let mut stored_activity = activities
         .into_iter()
         .find(|existing| existing.id == activity.id)
         .ok_or_else(|| "Activity not found.".to_string())?;
@@ -325,6 +329,8 @@ fn start_session(
         );
     }
     activity::validate_allowed_app_entries(&stored_activity.allowed_apps)?;
+    stored_activity.allowed_websites =
+        activity::canonicalize_allowed_websites(&stored_activity.allowed_websites);
 
     #[cfg(windows)]
     if !session::policy_fits_enforcement_transport(&stored_activity.allowed_apps) {

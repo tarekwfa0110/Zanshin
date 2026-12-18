@@ -38,7 +38,34 @@ cargo test --manifest-path src-tauri/Cargo.toml   # Rust unit tests
 cargo fmt --manifest-path src-tauri/Cargo.toml --check
 cargo clippy --manifest-path src-tauri/Cargo.toml -- -D warnings
 npx tsc --noEmit                                  # TypeScript type check
+npm run test:extension                            # Browser rule tests
 ```
+
+## Browser website enforcement (Windows)
+
+Website enforcement uses the **Zanshin Focus Guard** Manifest V3 extension and a small native messaging host. The extension uses Chromium's Declarative Net Request API; it does not read page contents or browsing history. Chrome and Microsoft Edge are supported.
+
+1. Build the native host:
+
+   ```powershell
+   cargo build --release --manifest-path src-tauri/Cargo.toml --bin zanshin-native-host
+   ```
+
+2. In Chrome, open `chrome://extensions` (or `edge://extensions`), enable Developer mode, and choose **Load unpacked**. Select this repository's `extension` folder. Copy the extension ID shown by the browser.
+3. Register the host for the browser(s) you use. For example:
+
+   ```powershell
+   .\scripts\install-native-host.ps1 -ExtensionId "your-32-character-extension-id" -HostExecutablePath ".\src-tauri\target\release\zanshin-native-host.exe"
+   ```
+
+   If you use both browsers, pass both IDs: `-ExtensionId @("chrome-id", "edge-id")`.
+4. Restart the browser. The extension popup should show **Connected · no active session** when Zanshin is not running a focus session.
+
+The installer writes a per-user native messaging registration under HKCU for Chrome and Edge. It does not require administrator privileges. To remove the registration, run `scripts/uninstall-native-host.ps1`.
+
+During an active session, only the activity's allowed domains (and their subdomains) are permitted for every blocked resource type. An empty website list blocks regular HTTP and HTTPS websites. Browser-internal pages are outside extension network rules. Website rules are session-scoped in the browser and are cleared when the browser closes; on reconnect, the extension reads the persisted Zanshin session and restores the correct rules. The extension also persists the active deadline and clears its rules at expiry or on the next worker start even if the native host is unreachable.
+
+The native host accepts only a read-only `get_state` request, validates the calling extension ID against the locally registered IDs, and returns only the active session ID, end time, and allowed website domains. It does not expose activity names, allowed applications, or other app data. The host canonicalizes and bounds website entries before returning them, so sessions created by older builds are limited to plain domains and stay within the native message limit. The host re-checks the registered ID list on every request, so removing an extension ID or running the uninstaller stops an already-open host on its next poll.
 
 ## Data storage
 

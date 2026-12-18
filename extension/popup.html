@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Zanshin Focus Guard</title>
+    <link rel="stylesheet" href="popup.css">
+  </head>
+  <body>
+    <main>
+      <header>
+        <div class="mark">Z</div>
+        <div>
+          <h1>Zanshin</h1>
+          <p>Focus Guard</p>
+        </div>
+      </header>
+      <section id="status" class="status" aria-live="polite">
+        <span class="dot"></span>
+        <span id="status-label">Checking connection…</span>
+      </section>
+      <section id="session" hidden>
+        <p class="eyebrow">ACTIVE SESSION</p>
+        <p id="remaining" class="remaining">—</p>
+        <p class="muted">time remaining</p>
+        <div class="divider"></div>
+        <p class="eyebrow">ALLOWED WEBSITES</p>
+        <p id="empty" class="muted" hidden>No websites allowed. All regular websites are blocked.</p>
+        <ul id="websites"></ul>
+      </section>
+      <p id="error" class="error" hidden></p>
+      <footer>Website rules are controlled by your active Zanshin session.</footer>
+    </main>
+    <script src="popup.js"></script>
+  </body>
+</html>

@@ -78,7 +78,7 @@ export default function SessionPrepDialog({
         aria-modal="true"
         aria-label={`Start ${activity.name} focus session`}
         tabIndex={-1}
-        className="w-full max-w-lg rounded-3xl border border-slate-200 bg-white p-6 shadow-2xl outline-none dark:border-slate-700 dark:bg-slate-900"
+        className="max-h-[calc(100vh-3rem)] w-full max-w-lg overflow-y-auto rounded-3xl border border-slate-200 bg-white p-6 shadow-2xl outline-none dark:border-slate-700 dark:bg-slate-900"
       >
         <p className="text-xs font-semibold uppercase tracking-[0.2em] text-blue-600 dark:text-blue-300">
           Focus session
@@ -118,6 +118,34 @@ export default function SessionPrepDialog({
         {activity.allowed_apps.length === 0 && enforcementSupported && (
           <p className="mt-4 rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-900 dark:border-amber-700 dark:bg-amber-950/40 dark:text-amber-200">
             No apps are allowed — every visible app will be closed when the session starts.
+          </p>
+        )}
+
+        <div className="mt-5">
+          <h3 className="text-sm font-medium text-slate-700 dark:text-slate-200">
+            Allowed websites
+          </h3>
+          <div className="mt-2 flex flex-wrap gap-2">
+            {activity.allowed_websites.length > 0 ? (
+              activity.allowed_websites.map((website) => (
+                <span
+                  key={website}
+                  className="rounded-full bg-slate-100 px-3 py-1 text-xs font-medium text-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                >
+                  {website}
+                </span>
+              ))
+            ) : (
+              <span className="text-sm text-slate-500 dark:text-slate-400">None</span>
+            )}
+          </div>
+          <p className="mt-3 text-xs text-slate-500 dark:text-slate-400">
+            Website blocking requires the Zanshin Focus Guard extension to be installed and connected in Chrome or Edge. Allowed domains include their subdomains.
+          </p>
+        </div>
+        {activity.allowed_websites.length === 0 && (
+          <p className="mt-3 rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-900 dark:border-amber-700 dark:bg-amber-950/40 dark:text-amber-200">
+            No websites are allowed — all regular websites will be blocked when Focus Guard is connected.
           </p>
         )}
 

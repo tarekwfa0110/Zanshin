@@ -107,9 +107,12 @@ function FormModal({
               name="allowed_websites"
               id="allowed_websites"
               defaultValue={defaultValues?.allowed_websites?.join(",")}
-              placeholder="Allowed websites"
+              placeholder="github.com, docs.rs"
               className="w-full rounded-2xl border border-slate-300 bg-white px-4 py-3 text-slate-900 shadow-sm outline-none transition placeholder:text-slate-400 focus:border-blue-500 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
             />
+            <p className="-mt-2 text-xs text-slate-500 dark:text-slate-400">
+              Enter domains separated by commas. Subdomains are included automatically.
+            </p>
 
             <div className="flex flex-col-reverse gap-3 pt-2 sm:flex-row sm:justify-end">
               <button
