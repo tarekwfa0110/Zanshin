@@ -63,9 +63,9 @@ Website enforcement uses the **Zanshin Focus Guard** Manifest V3 extension and a
 
 The installer writes a per-user native messaging registration under HKCU for Chrome and Edge. It does not require administrator privileges. To remove the registration, run `scripts/uninstall-native-host.ps1`.
 
-During an active session, only the activity's allowed domains (and their subdomains) are permitted. An empty website list blocks regular HTTP and HTTPS websites. Browser-internal pages are outside extension network rules. Website rules are session-scoped in the browser and are cleared when the browser closes; on reconnect, the extension reads the persisted Zanshin session and restores the correct rules.
+During an active session, only the activity's allowed domains (and their subdomains) are permitted for every blocked resource type. An empty website list blocks regular HTTP and HTTPS websites. Browser-internal pages are outside extension network rules. Website rules are session-scoped in the browser and are cleared when the browser closes; on reconnect, the extension reads the persisted Zanshin session and restores the correct rules. The extension also persists the active deadline and clears its rules at expiry or on the next worker start even if the native host is unreachable.
 
-The native host accepts only a read-only `get_state` request, validates the calling extension ID against the locally registered IDs, and returns only the active session ID, end time, and allowed website domains. It does not expose activity names, allowed applications, or other app data.
+The native host accepts only a read-only `get_state` request, validates the calling extension ID against the locally registered IDs, and returns only the active session ID, end time, and allowed website domains. It does not expose activity names, allowed applications, or other app data. The host re-checks the registered ID list on every request, so removing an extension ID or running the uninstaller stops an already-open host on its next poll.
 
 ## Data storage
 

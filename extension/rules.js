@@ -48,6 +48,11 @@ export function normalizeDomain(input) {
   return value;
 }
 
+const BLOCKED_RESOURCE_TYPES = [
+  "main_frame", "sub_frame", "stylesheet", "script", "image", "font", "object",
+  "xmlhttprequest", "ping", "csp_report", "media", "websocket", "other",
+];
+
 export function createSessionRules(websites) {
   if (!Array.isArray(websites)) throw new Error("Allowed websites must be a list.");
   const domains = [...new Set(websites.map(normalizeDomain))];
@@ -62,7 +67,7 @@ export function createSessionRules(websites) {
       action: { type: "block" },
       condition: {
         urlFilter: "|http://",
-        resourceTypes: ["main_frame", "sub_frame", "stylesheet", "script", "image", "font", "object", "xmlhttprequest", "ping", "csp_report", "media", "websocket", "other"],
+        resourceTypes: BLOCKED_RESOURCE_TYPES,
       },
     },
     {
@@ -71,16 +76,16 @@ export function createSessionRules(websites) {
       action: { type: "block" },
       condition: {
         urlFilter: "|https://",
-        resourceTypes: ["main_frame", "sub_frame", "stylesheet", "script", "image", "font", "object", "xmlhttprequest", "ping", "csp_report", "media", "websocket", "other"],
+        resourceTypes: BLOCKED_RESOURCE_TYPES,
       },
     },
     ...domains.map((domain, index) => ({
       id: 100 + index,
       priority: 2,
-      action: { type: "allowAllRequests" },
+      action: { type: "allow" },
       condition: {
         requestDomains: [domain],
-        resourceTypes: ["main_frame"],
+        resourceTypes: BLOCKED_RESOURCE_TYPES,
       },
     })),
   ];

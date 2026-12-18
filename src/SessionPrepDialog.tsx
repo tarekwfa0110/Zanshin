@@ -78,7 +78,7 @@ export default function SessionPrepDialog({
         aria-modal="true"
         aria-label={`Start ${activity.name} focus session`}
         tabIndex={-1}
-        className="w-full max-w-lg rounded-3xl border border-slate-200 bg-white p-6 shadow-2xl outline-none dark:border-slate-700 dark:bg-slate-900"
+        className="max-h-[calc(100vh-3rem)] w-full max-w-lg overflow-y-auto rounded-3xl border border-slate-200 bg-white p-6 shadow-2xl outline-none dark:border-slate-700 dark:bg-slate-900"
       >
         <p className="text-xs font-semibold uppercase tracking-[0.2em] text-blue-600 dark:text-blue-300">
           Focus session

@@ -49,7 +49,7 @@ fn native_host_dir() -> Result<PathBuf, String> {
         .join("NativeMessaging"))
 }
 
-fn verify_extension_origin() -> Result<(), String> {
+fn extension_id_from_origin() -> Result<String, String> {
     let origin = std::env::args()
         .nth(1)
         .ok_or_else(|| "Browser did not provide an extension origin.".to_string())?;
@@ -64,7 +64,10 @@ fn verify_extension_origin() -> Result<(), String> {
     if id.len() != 32 || !id.bytes().all(|byte| (b'a'..=b'p').contains(&byte)) {
         return Err("Invalid extension origin.".to_string());
     }
+    Ok(id.to_string())
+}
 
+fn verify_extension_registered(id: &str) -> Result<(), String> {
     let allowed_path = native_host_dir()?.join("allowed-extension-ids.txt");
     let allowed = std::fs::read_to_string(allowed_path)
         .map_err(|_| "Native host is not registered. Run install-native-host.ps1.".to_string())?;
@@ -72,6 +75,12 @@ fn verify_extension_origin() -> Result<(), String> {
         return Err("This extension ID is not registered with Zanshin.".to_string());
     }
     Ok(())
+}
+
+fn verify_extension_origin() -> Result<String, String> {
+    let id = extension_id_from_origin()?;
+    verify_extension_registered(&id)?;
+    Ok(id)
 }
 
 fn active_session_file() -> Result<PathBuf, String> {
@@ -150,7 +159,7 @@ fn write_response(writer: &mut impl Write, response: &Response) -> io::Result<()
 }
 
 fn run() -> Result<(), String> {
-    verify_extension_origin()?;
+    let extension_id = verify_extension_origin()?;
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut reader = stdin.lock();
@@ -173,6 +182,7 @@ fn run() -> Result<(), String> {
         reader
             .read_exact(&mut payload)
             .map_err(|error| format!("Failed to read native message: {error}"))?;
+        verify_extension_registered(&extension_id)?;
 
         let request: Request = serde_json::from_slice(&payload)
             .map_err(|error| format!("Invalid native message: {error}"))?;

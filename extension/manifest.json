@@ -6,7 +6,8 @@
   "permissions": [
     "nativeMessaging",
     "declarativeNetRequest",
-    "storage"
+    "storage",
+    "alarms"
   ],
   "background": {
     "service_worker": "service-worker.js",

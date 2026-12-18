@@ -101,18 +101,7 @@ pub(crate) fn validate_allowed_app_entries(entries: &[String]) -> Result<(), Str
     Ok(())
 }
 
-pub(crate) fn validate_allowed_website_entries(entries: &[String]) -> Result<(), String> {
-    let mut domains = std::collections::HashSet::new();
-    for entry in entries {
-        domains.insert(normalize_website_domain(entry)?);
-        if domains.len() > 4_000 {
-            return Err("An activity can contain at most 4,000 allowed websites.".to_string());
-        }
-    }
-    Ok(())
-}
-
-fn normalize_allowed_websites(entries: &mut Vec<String>) -> Result<(), String> {
+pub(crate) fn normalize_allowed_websites(entries: &mut Vec<String>) -> Result<(), String> {
     let mut normalized = Vec::with_capacity(entries.len());
     for entry in entries.drain(..) {
         let domain = normalize_website_domain(&entry)?;
@@ -205,9 +194,7 @@ fn normalize_entries(entries: &mut Vec<String>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        normalize_website_domain, validate_allowed_website_entries, Activity, ActivityInput,
-    };
+    use super::{normalize_allowed_websites, normalize_website_domain, Activity, ActivityInput};
 
     fn valid_activity() -> Activity {
         Activity {
@@ -329,25 +316,28 @@ mod tests {
                 normalize_website_domain(invalid).is_err(),
                 "expected {invalid:?} to fail"
             );
+            let mut stored = vec![invalid.to_string()];
             assert!(
-                validate_allowed_website_entries(&[invalid.to_string()]).is_err(),
+                normalize_allowed_websites(&mut stored).is_err(),
                 "expected stored {invalid:?} to fail"
             );
         }
     }
 
     #[test]
-    fn validates_stored_websites_with_the_browser_rule_budget() {
-        validate_allowed_website_entries(&[
+    fn normalizes_stored_websites_and_enforces_browser_rule_budget() {
+        let mut stored = vec![
             "github.com".to_string(),
             "https://docs.rs/tokio".to_string(),
             "Example.com:8443".to_string(),
-        ])
-        .unwrap();
+            "github.com".to_string(),
+        ];
+        normalize_allowed_websites(&mut stored).unwrap();
+        assert_eq!(stored, vec!["github.com", "docs.rs", "example.com"]);
 
-        let too_many: Vec<String> = (0..=4_000)
+        let mut too_many: Vec<String> = (0..=4_000)
             .map(|index| format!("site{index}.example.com"))
             .collect();
-        assert!(validate_allowed_website_entries(&too_many).is_err());
+        assert!(normalize_allowed_websites(&mut too_many).is_err());
     }
 }

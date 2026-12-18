@@ -21,13 +21,15 @@ test("rejects malformed and unsupported website entries", () => {
   }
 });
 
-test("creates a block-all baseline and allow rules for each unique domain", () => {
+test("creates block rules and domain-scoped allow rules for each unique domain", () => {
   const rules = createSessionRules(["example.com", "https://docs.example.com/path", "example.com"]);
   assert.equal(rules.length, 4);
   assert.deepEqual(rules.slice(0, 2).map((rule) => rule.action.type), ["block", "block"]);
-  assert.equal(rules[2].action.type, "allowAllRequests");
+  assert.equal(rules[2].action.type, "allow");
   assert.deepEqual(rules[2].condition.requestDomains, ["example.com"]);
-  assert.deepEqual(rules[2].condition.resourceTypes, ["main_frame"]);
+  assert.ok(rules[2].condition.resourceTypes.includes("main_frame"));
+  assert.ok(rules[2].condition.resourceTypes.includes("sub_frame"));
+  assert.ok(rules[2].condition.resourceTypes.includes("image"));
   assert.deepEqual(rules[3].condition.requestDomains, ["docs.example.com"]);
 });
 

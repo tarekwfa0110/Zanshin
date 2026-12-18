@@ -314,7 +314,7 @@ fn start_session(
     }
 
     let activities = read_activities(&app)?;
-    let stored_activity = activities
+    let mut stored_activity = activities
         .into_iter()
         .find(|existing| existing.id == activity.id)
         .ok_or_else(|| "Activity not found.".to_string())?;
@@ -325,7 +325,7 @@ fn start_session(
         );
     }
     activity::validate_allowed_app_entries(&stored_activity.allowed_apps)?;
-    activity::validate_allowed_website_entries(&stored_activity.allowed_websites)?;
+    activity::normalize_allowed_websites(&mut stored_activity.allowed_websites)?;
 
     #[cfg(windows)]
     if !session::policy_fits_enforcement_transport(&stored_activity.allowed_apps) {
