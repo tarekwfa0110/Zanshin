@@ -149,7 +149,7 @@ fn normalize_website_domain(input: &str) -> Result<String, String> {
         authority
     };
 
-    let domain = host.trim_end_matches('.').to_ascii_lowercase();
+    let domain = host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase();
     if domain.is_empty() || domain.len() > 253 || !domain.is_ascii() {
         return Err(format!("Website \"{input}\" must be a valid ASCII domain name (use punycode for IDNs)."));
     }
@@ -286,7 +286,7 @@ mod tests {
 
     #[test]
     fn rejects_invalid_website_entries() {
-        for invalid in ["ftp://example.com", "https://user@example.com", "bad..domain", "-bad.com", "bad domain.com", "https://"] {
+        for invalid in ["ftp://example.com", "https://user@example.com", "bad..domain", "example.com..", "-bad.com", "bad domain.com", "https://"] {
             assert!(normalize_website_domain(invalid).is_err(), "expected {invalid:?} to fail");
         }
     }

@@ -15,5 +15,6 @@
   "action": {
     "default_title": "Zanshin Focus Guard",
     "default_popup": "popup.html"
-  }
+  },
+  "minimum_chrome_version": "101"
 }
