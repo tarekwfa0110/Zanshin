@@ -3,7 +3,8 @@ import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import type { Activity } from "./Activity";
 import FormModal from "./FormModal";
-import type { ActiveSession } from "./Activity";
+import SessionControls from "./SessionControls";
+import { useActiveSession } from "./useActiveSession";
 
 export default function AllActivities() {
   const [activities, setActivities] = useState<Activity[]>([]);
@@ -12,22 +13,18 @@ export default function AllActivities() {
   const [actionError, setActionError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [editingActivity, setEditingActivity] = useState<Activity | undefined>();
-  const [activeSession, setActiveSession] = useState<ActiveSession | null>(null);
-  const [isConfirmingEnd, setIsConfirmingEnd] = useState(false);
-  const [enforcementSupported, setEnforcementSupported] = useState(true);
-  const [clock, setClock] = useState(Date.now());
   const editRequestRef = useRef(0);
-
-  useEffect(() => {
-    invoke<ActiveSession | null>("get_active_session")
-      .then(setActiveSession)
-      .catch((error: unknown) => setActionError(String(error)));
-    invoke<boolean>("enforcement_supported")
-      .then(setEnforcementSupported)
-      .catch(() => setEnforcementSupported(false));
-    const timer = window.setInterval(() => setClock(Date.now()), 1000);
-    return () => window.clearInterval(timer);
-  }, []);
+  const {
+    activeSession,
+    isConfirmingEnd,
+    setIsConfirmingEnd,
+    enforcementSupported,
+    remainingTime,
+    sessionError,
+    isStarting,
+    startSession,
+    endSession,
+  } = useActiveSession();
 
   useEffect(() => {
     invoke<Activity[]>("get_activities")
@@ -35,48 +32,6 @@ export default function AllActivities() {
       .catch((error: unknown) => setLoadError(String(error)))
       .finally(() => setIsLoading(false));
   }, []);
-
-  const startFocusSession = async (activity: Activity) => {
-    setActionError(null);
-    try {
-      const session = await invoke<ActiveSession>("start_session", { activityId: activity.id });
-      setActiveSession(session);
-      setIsConfirmingEnd(false);
-    } catch (error) {
-      setActionError(String(error));
-    }
-  };
-
-  const endFocusSession = async () => {
-    if (!activeSession) return;
-    setActionError(null);
-    try {
-      await invoke("end_session", { sessionId: activeSession.session_id });
-      setActiveSession(null);
-      setIsConfirmingEnd(false);
-    } catch (error) {
-      setActionError(String(error));
-    }
-  };
-
-  const remainingSeconds = activeSession
-    ? Math.max(0, activeSession.ends_at - Math.floor(clock / 1000))
-    : 0;
-  const remainingTime = `${Math.floor(remainingSeconds / 60)}:${String(remainingSeconds % 60).padStart(2, "0")}`;
-
-  useEffect(() => {
-    if (activeSession && remainingSeconds === 0) {
-      invoke<ActiveSession | null>("get_active_session")
-        .then((session) => {
-          setActiveSession(session);
-          if (!session) setIsConfirmingEnd(false);
-        })
-        .catch(() => {
-          setActiveSession(null);
-          setIsConfirmingEnd(false);
-        });
-    }
-  }, [activeSession, remainingSeconds]);
 
   const updateActivity = async (id: number, activity: Activity) => {
     const updated = await invoke<Activity>("update_activity", { id, activity });
@@ -153,9 +108,9 @@ export default function AllActivities() {
           Couldn't load activities: {loadError}
         </p>
       )}
-      {actionError && !editingActivity && (
+      {(actionError || sessionError) && !editingActivity && (
         <p role="alert" className="mb-4 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">
-          {actionError}
+          {actionError ?? sessionError}
         </p>
       )}
 
@@ -172,33 +127,12 @@ export default function AllActivities() {
                   : "Timer-only session: app blocking isn't available on this platform."}
               </p>
             </div>
-            <div className="flex flex-col items-end gap-2">
-              {isConfirmingEnd && (
-                <div
-                  role="alertdialog"
-                  aria-label="Confirm ending focus session"
-                  className="flex flex-wrap items-center justify-end gap-2 rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-900 dark:border-amber-700 dark:bg-amber-950/40 dark:text-amber-200"
-                >
-                  <span>End this focus session early?</span>
-                  <button type="button" onClick={() => void endFocusSession()} className="rounded-full bg-amber-600 px-3 py-1.5 text-xs font-medium text-white transition hover:bg-amber-500">
-                    Confirm end
-                  </button>
-                  <button type="button" onClick={() => setIsConfirmingEnd(false)} className="rounded-full border border-amber-400 px-3 py-1.5 text-xs font-medium transition hover:bg-amber-100 dark:hover:bg-amber-900/40">
-                    Keep focusing
-                  </button>
-                </div>
-              )}
-              <div className="flex flex-wrap gap-2">
-                {!isConfirmingEnd && (
-                  <button type="button" onClick={() => setIsConfirmingEnd(true)} className="rounded-full border border-slate-300 px-4 py-2 text-sm font-medium text-slate-700 transition hover:bg-white dark:border-slate-600 dark:text-slate-200 dark:hover:bg-slate-900">
-                    End early
-                  </button>
-                )}
-                <button type="button" onClick={() => void endFocusSession()} className="rounded-full bg-red-600 px-4 py-2 text-sm font-medium text-white transition hover:bg-red-500">
-                  Emergency exit
-                </button>
-              </div>
-            </div>
+            <SessionControls
+              isConfirmingEnd={isConfirmingEnd}
+              onRequestEnd={() => setIsConfirmingEnd(true)}
+              onCancelEnd={() => setIsConfirmingEnd(false)}
+              onConfirmEnd={() => void endSession()}
+            />
           </div>
         </section>
       )}
@@ -272,8 +206,8 @@ export default function AllActivities() {
                   <div className="mt-4 flex flex-wrap items-center gap-3">
                     <button
                       type="button"
-                      disabled={Boolean(activeSession)}
-                      onClick={() => void startFocusSession(activity)}
+                      disabled={Boolean(activeSession) || isStarting}
+                      onClick={() => void startSession(activity.id)}
                       className="rounded-full bg-blue-600 px-4 py-2 text-sm font-medium text-white transition hover:bg-blue-500 disabled:cursor-not-allowed disabled:opacity-50"
                     >
                       {activeSession?.activity.id === activity.id ? "Session active" : "Start session"}
