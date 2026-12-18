@@ -44,14 +44,18 @@ fn now_unix() -> u64 {
 fn native_host_dir() -> Result<PathBuf, String> {
     let local_app_data = std::env::var_os("LOCALAPPDATA")
         .ok_or_else(|| "LOCALAPPDATA is not available.".to_string())?;
-    Ok(PathBuf::from(local_app_data).join("Zanshin").join("NativeMessaging"))
+    Ok(PathBuf::from(local_app_data)
+        .join("Zanshin")
+        .join("NativeMessaging"))
 }
 
 fn verify_extension_origin() -> Result<(), String> {
-    let origin = std::env::args().nth(1)
+    let origin = std::env::args()
+        .nth(1)
         .ok_or_else(|| "Browser did not provide an extension origin.".to_string())?;
     let prefix = "chrome-extension://";
-    let id = origin.strip_prefix(prefix)
+    let id = origin
+        .strip_prefix(prefix)
         .ok_or_else(|| "Unexpected native messaging origin.".to_string())?
         .trim_end_matches('/');
     if id.contains('/') {
@@ -71,8 +75,8 @@ fn verify_extension_origin() -> Result<(), String> {
 }
 
 fn active_session_file() -> Result<PathBuf, String> {
-    let roaming = std::env::var_os("APPDATA")
-        .ok_or_else(|| "APPDATA is not available.".to_string())?;
+    let roaming =
+        std::env::var_os("APPDATA").ok_or_else(|| "APPDATA is not available.".to_string())?;
     Ok(PathBuf::from(roaming)
         .join("com.tarek.prodblock")
         .join("active_session.json"))
@@ -135,7 +139,10 @@ fn write_response(writer: &mut impl Write, response: &Response) -> io::Result<()
     let payload = serde_json::to_vec(response)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     if payload.len() > MAX_MESSAGE_BYTES {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "Response is too large."));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Response is too large.",
+        ));
     }
     writer.write_all(&(payload.len() as u32).to_ne_bytes())?;
     writer.write_all(&payload)?;
@@ -163,7 +170,8 @@ fn run() -> Result<(), String> {
         }
 
         let mut payload = vec![0_u8; message_length];
-        reader.read_exact(&mut payload)
+        reader
+            .read_exact(&mut payload)
             .map_err(|error| format!("Failed to read native message: {error}"))?;
 
         let request: Request = serde_json::from_slice(&payload)

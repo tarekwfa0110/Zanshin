@@ -6,12 +6,17 @@ test("normalizes a URL to its hostname", () => {
   assert.equal(normalizeDomain(" HTTPS://Docs.Rust-Lang.org/book/ "), "docs.rust-lang.org");
 });
 
-test("normalizes trailing dots and case", () => {
+test("normalizes trailing dots, case, and ports", () => {
   assert.equal(normalizeDomain("Example.COM."), "example.com");
+  assert.equal(normalizeDomain("Example.com:8443/path"), "example.com");
 });
 
 test("rejects malformed and unsupported website entries", () => {
-  for (const value of ["", "ftp://example.com", "https://user@example.com", "bad..domain", "-bad.com", "bad domain.com"]) {
+  for (const value of [
+    "", "ftp://example.com", "https://user@example.com", "example.com@evil.com",
+    "example.com:0", "example.com:70000", "example.com:bad", "bad..domain",
+    "-bad.com", "bad domain.com",
+  ]) {
     assert.throws(() => normalizeDomain(value), value);
   }
 });

@@ -101,11 +101,25 @@ pub(crate) fn validate_allowed_app_entries(entries: &[String]) -> Result<(), Str
     Ok(())
 }
 
+pub(crate) fn validate_allowed_website_entries(entries: &[String]) -> Result<(), String> {
+    let mut domains = std::collections::HashSet::new();
+    for entry in entries {
+        domains.insert(normalize_website_domain(entry)?);
+        if domains.len() > 4_000 {
+            return Err("An activity can contain at most 4,000 allowed websites.".to_string());
+        }
+    }
+    Ok(())
+}
+
 fn normalize_allowed_websites(entries: &mut Vec<String>) -> Result<(), String> {
     let mut normalized = Vec::with_capacity(entries.len());
     for entry in entries.drain(..) {
         let domain = normalize_website_domain(&entry)?;
-        if !normalized.iter().any(|existing: &String| existing == &domain) {
+        if !normalized
+            .iter()
+            .any(|existing: &String| existing == &domain)
+        {
             normalized.push(domain);
         }
     }
@@ -151,7 +165,9 @@ fn normalize_website_domain(input: &str) -> Result<String, String> {
 
     let domain = host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase();
     if domain.is_empty() || domain.len() > 253 || !domain.is_ascii() {
-        return Err(format!("Website \"{input}\" must be a valid ASCII domain name (use punycode for IDNs)."));
+        return Err(format!(
+            "Website \"{input}\" must be a valid ASCII domain name (use punycode for IDNs)."
+        ));
     }
 
     let valid = domain.split('.').all(|label| {
@@ -159,7 +175,9 @@ fn normalize_website_domain(input: &str) -> Result<String, String> {
             && label.len() <= 63
             && !label.starts_with('-')
             && !label.ends_with('-')
-            && label.chars().all(|character| character.is_ascii_alphanumeric() || character == '-')
+            && label
+                .chars()
+                .all(|character| character.is_ascii_alphanumeric() || character == '-')
     });
     if !valid {
         return Err(format!("Website \"{input}\" must be a valid domain name."));
@@ -187,7 +205,9 @@ fn normalize_entries(entries: &mut Vec<String>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{normalize_website_domain, Activity, ActivityInput};
+    use super::{
+        normalize_website_domain, validate_allowed_website_entries, Activity, ActivityInput,
+    };
 
     fn valid_activity() -> Activity {
         Activity {
@@ -276,8 +296,14 @@ mod tests {
 
     #[test]
     fn normalizes_websites_to_lowercase_hosts() {
-        assert_eq!(normalize_website_domain(" HTTPS://Docs.Rust-Lang.org/book/ ").unwrap(), "docs.rust-lang.org");
-        assert_eq!(normalize_website_domain("example.com:8443/path").unwrap(), "example.com");
+        assert_eq!(
+            normalize_website_domain(" HTTPS://Docs.Rust-Lang.org/book/ ").unwrap(),
+            "docs.rust-lang.org"
+        );
+        assert_eq!(
+            normalize_website_domain("example.com:8443/path").unwrap(),
+            "example.com"
+        );
         let mut activity = valid_activity();
         activity.allowed_websites = vec!["GitHub.com".into(), "https://github.com/docs".into()];
         activity.validate().unwrap();
@@ -286,8 +312,42 @@ mod tests {
 
     #[test]
     fn rejects_invalid_website_entries() {
-        for invalid in ["ftp://example.com", "https://user@example.com", "bad..domain", "example.com..", "-bad.com", "bad domain.com", "https://"] {
-            assert!(normalize_website_domain(invalid).is_err(), "expected {invalid:?} to fail");
+        for invalid in [
+            "ftp://example.com",
+            "https://user@example.com",
+            "example.com@evil.com",
+            "example.com:0",
+            "example.com:70000",
+            "example.com:bad",
+            "bad..domain",
+            "example.com..",
+            "-bad.com",
+            "bad domain.com",
+            "https://",
+        ] {
+            assert!(
+                normalize_website_domain(invalid).is_err(),
+                "expected {invalid:?} to fail"
+            );
+            assert!(
+                validate_allowed_website_entries(&[invalid.to_string()]).is_err(),
+                "expected stored {invalid:?} to fail"
+            );
         }
+    }
+
+    #[test]
+    fn validates_stored_websites_with_the_browser_rule_budget() {
+        validate_allowed_website_entries(&[
+            "github.com".to_string(),
+            "https://docs.rs/tokio".to_string(),
+            "Example.com:8443".to_string(),
+        ])
+        .unwrap();
+
+        let too_many: Vec<String> = (0..=4_000)
+            .map(|index| format!("site{index}.example.com"))
+            .collect();
+        assert!(validate_allowed_website_entries(&too_many).is_err());
     }
 }

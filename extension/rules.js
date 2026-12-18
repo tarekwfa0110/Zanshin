@@ -18,10 +18,20 @@ export function normalizeDomain(input) {
     }
     value = parsed.hostname;
   } else {
-    value = value.split(/[/?#]/, 1)[0];
-    if (value.includes("@") || value.includes(":")) {
-      throw new Error(`Enter a domain, not a URL with credentials or a port: ${input}`);
+    if (value.includes("@") || value.includes("\\")) {
+      throw new Error(`Enter a domain, not a URL with credentials or a path escape: ${input}`);
     }
+    const authority = value.split(/[/?#]/, 1)[0];
+    const [host, port, extra] = authority.split(":");
+    if (!authority || extra !== undefined) {
+      throw new Error(`Invalid website domain: ${input}`);
+    }
+    if (port !== undefined) {
+      if (!/^\d+$/.test(port) || Number(port) < 1 || Number(port) > 65535) {
+        throw new Error(`Website "${input}" has an invalid port.`);
+      }
+    }
+    value = host;
   }
 
   value = value.replace(/\.$/, "");

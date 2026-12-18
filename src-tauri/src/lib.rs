@@ -325,6 +325,7 @@ fn start_session(
         );
     }
     activity::validate_allowed_app_entries(&stored_activity.allowed_apps)?;
+    activity::validate_allowed_website_entries(&stored_activity.allowed_websites)?;
 
     #[cfg(windows)]
     if !session::policy_fits_enforcement_transport(&stored_activity.allowed_apps) {
