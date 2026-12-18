@@ -1,6 +1,10 @@
 mod activity;
 mod session;
 use activity::{Activity, ActivityInput};
+
+pub fn canonicalize_allowed_websites(entries: &[String]) -> Vec<String> {
+    activity::canonicalize_allowed_websites(entries)
+}
 struct ActivityStorageLock(Mutex<()>);
 struct FocusSessionLock(Mutex<()>);
 struct EnforcementHealthState(Mutex<EnforcementHealth>);
@@ -325,7 +329,8 @@ fn start_session(
         );
     }
     activity::validate_allowed_app_entries(&stored_activity.allowed_apps)?;
-    activity::normalize_allowed_websites(&mut stored_activity.allowed_websites)?;
+    stored_activity.allowed_websites =
+        activity::canonicalize_allowed_websites(&stored_activity.allowed_websites);
 
     #[cfg(windows)]
     if !session::policy_fits_enforcement_transport(&stored_activity.allowed_apps) {

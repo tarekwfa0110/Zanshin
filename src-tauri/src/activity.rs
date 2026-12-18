@@ -119,6 +119,22 @@ pub(crate) fn normalize_allowed_websites(entries: &mut Vec<String>) -> Result<()
     Ok(())
 }
 
+pub(crate) fn canonicalize_allowed_websites(entries: &[String]) -> Vec<String> {
+    let mut normalized = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for entry in entries {
+        if normalized.len() >= 4_000 {
+            break;
+        }
+        if let Ok(domain) = normalize_website_domain(entry) {
+            if seen.insert(domain.clone()) {
+                normalized.push(domain);
+            }
+        }
+    }
+    normalized
+}
+
 fn normalize_website_domain(input: &str) -> Result<String, String> {
     let input = input.trim();
     if input.is_empty() {
@@ -194,7 +210,10 @@ fn normalize_entries(entries: &mut Vec<String>) {
 
 #[cfg(test)]
 mod tests {
-    use super::{normalize_allowed_websites, normalize_website_domain, Activity, ActivityInput};
+    use super::{
+        canonicalize_allowed_websites, normalize_allowed_websites, normalize_website_domain,
+        Activity, ActivityInput,
+    };
 
     fn valid_activity() -> Activity {
         Activity {
@@ -339,5 +358,25 @@ mod tests {
             .map(|index| format!("site{index}.example.com"))
             .collect();
         assert!(normalize_allowed_websites(&mut too_many).is_err());
+    }
+
+    #[test]
+    fn canonicalizes_legacy_session_websites_for_the_browser_host() {
+        let entries = [
+            "https://user:secret@example.com/private?token=1".to_string(),
+            "https://Docs.Rust-Lang.org/book?private=1".to_string(),
+            "bad domain".to_string(),
+            "docs.rust-lang.org".to_string(),
+            "Example.com:8443".to_string(),
+        ];
+        assert_eq!(
+            canonicalize_allowed_websites(&entries),
+            vec!["docs.rust-lang.org", "example.com"]
+        );
+
+        let many: Vec<String> = (0..4_010)
+            .map(|index| format!("site{index}.example.com"))
+            .collect();
+        assert_eq!(canonicalize_allowed_websites(&many).len(), 4_000);
     }
 }

@@ -11,19 +11,20 @@ let reconnectTimer = null;
 let expiryTimer = null;
 let isConnecting = false;
 let lastAppliedSession = null;
+let operationQueue = Promise.resolve();
+
+function enqueueOperation(operation) {
+  const result = operationQueue.then(() => operation());
+  operationQueue = result.catch(() => {});
+  return result;
+}
 
 async function publishStatus(status) {
   await chrome.storage.local.set({ zanshinStatus: status });
 }
 
 function createExpiryAlarm(when) {
-  return new Promise((resolve, reject) => {
-    chrome.alarms.create(EXPIRY_ALARM, { when }, () => {
-      const error = chrome.runtime.lastError;
-      if (error) reject(new Error(error.message));
-      else resolve();
-    });
-  });
+  return Promise.resolve(chrome.alarms.create(EXPIRY_ALARM, { when }));
 }
 
 function clearExpiryAlarm() {
@@ -34,6 +35,11 @@ function clearExpiryAlarm() {
       else resolve();
     });
   });
+}
+
+async function getAppliedSession() {
+  const stored = await chrome.storage.local.get(APPLIED_SESSION_KEY);
+  return stored[APPLIED_SESSION_KEY] || null;
 }
 
 async function clearExpirySchedule() {
@@ -83,7 +89,7 @@ async function scheduleExpiry(expiresAtMs) {
   const remaining = expiresAtMs - Date.now();
   if (remaining <= 0) return false;
   expiryTimer = setTimeout(() => {
-    void reconcileExpiry().catch(reportExpiryError);
+    void enqueueOperation(reconcileExpiry).catch(reportExpiryError);
   }, Math.min(remaining, MAX_TIMEOUT_MS));
   try {
     await createExpiryAlarm(expiresAtMs);
@@ -95,11 +101,29 @@ async function scheduleExpiry(expiresAtMs) {
   return true;
 }
 
+async function restorePreviousApply(previous) {
+  try {
+    if (previous && typeof previous.expiresAt === "number" && previous.expiresAt > Date.now()) {
+      await chrome.storage.local.set({ [APPLIED_SESSION_KEY]: previous });
+      if (await scheduleExpiry(previous.expiresAt)) return;
+    }
+    await clearBlockingRules();
+  } catch {
+    await clearBlockingRules().catch(() => {});
+  }
+}
+
 async function reconcileExpiry() {
-  const stored = await chrome.storage.local.get(APPLIED_SESSION_KEY);
-  const applied = stored[APPLIED_SESSION_KEY];
+  const applied = await getAppliedSession();
   if (!applied || typeof applied.expiresAt !== "number") {
-    await clearExpirySchedule();
+    const current = await chrome.declarativeNetRequest.getSessionRules();
+    if (current.length) {
+      await clearBlockingRules();
+      await publishInactiveAfterExpiry();
+    } else {
+      lastAppliedSession = null;
+      await clearExpirySchedule();
+    }
     return;
   }
   if (applied.expiresAt > Date.now() && (await scheduleExpiry(applied.expiresAt))) {
@@ -146,12 +170,7 @@ async function applySnapshot(snapshot) {
   const sessionKey = `${snapshot.session_id}:${snapshot.ends_at}:${(snapshot.allowed_websites || []).join(",")}`;
   if (sessionKey !== lastAppliedSession) {
     const rules = createSessionRules(snapshot.allowed_websites || []);
-    const current = await chrome.declarativeNetRequest.getSessionRules();
-    await chrome.declarativeNetRequest.updateSessionRules({
-      removeRuleIds: current.map((rule) => rule.id),
-      addRules: rules,
-    });
-    lastAppliedSession = sessionKey;
+    const previousApplied = await getAppliedSession();
     try {
       await chrome.storage.local.set({ [APPLIED_SESSION_KEY]: { expiresAt } });
       if (!(await scheduleExpiry(expiresAt))) {
@@ -159,8 +178,14 @@ async function applySnapshot(snapshot) {
         await publishInactiveAfterExpiry();
         return;
       }
+      const current = await chrome.declarativeNetRequest.getSessionRules();
+      await chrome.declarativeNetRequest.updateSessionRules({
+        removeRuleIds: current.map((rule) => rule.id),
+        addRules: rules,
+      });
+      lastAppliedSession = sessionKey;
     } catch (error) {
-      await clearBlockingRules().catch(() => {});
+      await restorePreviousApply(previousApplied);
       throw error;
     }
   }
@@ -200,7 +225,7 @@ function connect() {
     isConnecting = false;
 
     port.onMessage.addListener((message) => {
-      void applySnapshot(message).catch((error) => {
+      void enqueueOperation(() => applySnapshot(message)).catch((error) => {
         void publishStatus({
           connected: true,
           healthy: false,
@@ -234,7 +259,7 @@ function connect() {
 
 async function reconcileOnStartup() {
   try {
-    await reconcileExpiry();
+    await enqueueOperation(reconcileExpiry);
   } catch (error) {
     await publishStatus({
       connected: false,
@@ -254,7 +279,7 @@ chrome.runtime.onStartup.addListener(connectWhenReady);
 chrome.runtime.onInstalled.addListener(connectWhenReady);
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name !== EXPIRY_ALARM) return;
-  void reconcileExpiry().catch(reportExpiryError);
+  void enqueueOperation(reconcileExpiry).catch(reportExpiryError);
 });
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (message?.type === "get_status") {

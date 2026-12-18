@@ -1,3 +1,4 @@
+use prodblock_lib::canonicalize_allowed_websites;
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
@@ -117,7 +118,7 @@ fn read_session_state() -> Response {
         active: true,
         session_id: Some(session.session_id),
         ends_at: Some(session.ends_at),
-        allowed_websites: session.activity.allowed_websites,
+        allowed_websites: canonicalize_allowed_websites(&session.activity.allowed_websites),
         error: None,
     }
 }
