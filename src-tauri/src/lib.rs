@@ -249,12 +249,22 @@ fn update_activity(
     if activity.id != id {
         return Err("Activity ID does not match the requested activity.".to_string());
     }
-    activity.validate()?;
 
     let mut activities = read_activities(&app)?;
     let Some(index) = activities.iter().position(|existing| existing.id == id) else {
         return Err("Activity not found.".to_string());
     };
+    // An edit that leaves the website list untouched must not be gated on
+    // legacy entries the stricter browser validator rejects. Validate the
+    // canonical form, then preserve the stored entries verbatim.
+    if activity.allowed_websites == activities[index].allowed_websites {
+        let stored_websites = activities[index].allowed_websites.clone();
+        activity.allowed_websites = activity::canonicalize_allowed_websites(&stored_websites);
+        activity.validate()?;
+        activity.allowed_websites = stored_websites;
+    } else {
+        activity.validate()?;
+    }
 
     activities[index] = activity.clone();
     write_activities(&app, &activities)?;

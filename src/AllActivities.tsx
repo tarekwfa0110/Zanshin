@@ -6,6 +6,7 @@ import FormModal from "./FormModal";
 import SessionControls from "./SessionControls";
 import SessionPrepDialog from "./SessionPrepDialog";
 import { useActiveSession } from "./useActiveSession";
+import { canonicalizeWebsites } from "./websitePolicy";
 
 export default function AllActivities() {
   const [activities, setActivities] = useState<Activity[]>([]);
@@ -197,7 +198,9 @@ export default function AllActivities() {
         </div>
       ) : (
         <section className="grid gap-5 sm:grid-cols-2 xl:grid-cols-3">
-          {activities.map((activity) => (
+          {activities.map((activity) => {
+            const websitePolicy = canonicalizeWebsites(activity.allowed_websites);
+            return (
             <article
               key={activity.id}
               className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm transition hover:-translate-y-0.5 hover:shadow-md dark:border-slate-700 dark:bg-slate-900"
@@ -239,8 +242,8 @@ export default function AllActivities() {
                     Allowed Websites
                   </h3>
                   <div className="flex flex-wrap gap-2">
-                    {activity.allowed_websites.length > 0 ? (
-                      activity.allowed_websites.map((website) => (
+                    {websitePolicy.websites.length > 0 ? (
+                      websitePolicy.websites.map((website) => (
                         <span key={website} className="rounded-full bg-slate-100 px-3 py-1 text-xs font-medium text-slate-700 dark:bg-slate-800 dark:text-slate-200">
                           {website}
                         </span>
@@ -292,7 +295,8 @@ export default function AllActivities() {
                 </div>
               </div>
             </article>
-          ))}
+            );
+          })}
         </section>
       )}
 

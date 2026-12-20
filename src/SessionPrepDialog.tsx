@@ -1,6 +1,7 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useMemo, useRef } from "react";
 import type { RefObject } from "react";
 import type { Activity } from "./Activity";
+import { canonicalizeWebsites } from "./websitePolicy";
 
 const FOCUSABLE_SELECTOR =
   'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
@@ -29,6 +30,10 @@ export default function SessionPrepDialog({
   returnFocusRef,
 }: SessionPrepDialogProps) {
   const dialogRef = useRef<HTMLDivElement>(null);
+  const websitePolicy = useMemo(
+    () => canonicalizeWebsites(activity.allowed_websites),
+    [activity.allowed_websites],
+  );
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -126,8 +131,8 @@ export default function SessionPrepDialog({
             Allowed websites
           </h3>
           <div className="mt-2 flex flex-wrap gap-2">
-            {activity.allowed_websites.length > 0 ? (
-              activity.allowed_websites.map((website) => (
+            {websitePolicy.websites.length > 0 ? (
+              websitePolicy.websites.map((website) => (
                 <span
                   key={website}
                   className="rounded-full bg-slate-100 px-3 py-1 text-xs font-medium text-slate-700 dark:bg-slate-800 dark:text-slate-200"
@@ -143,9 +148,14 @@ export default function SessionPrepDialog({
             Website blocking requires the Zanshin Focus Guard extension to be installed and connected in Chrome or Edge. Allowed domains include their subdomains.
           </p>
         </div>
-        {activity.allowed_websites.length === 0 && (
+        {websitePolicy.websites.length === 0 && (
           <p className="mt-3 rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-900 dark:border-amber-700 dark:bg-amber-950/40 dark:text-amber-200">
             No websites are allowed — all regular websites will be blocked when Focus Guard is connected.
+          </p>
+        )}
+        {websitePolicy.omitted > 0 && (
+          <p className="mt-3 rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-900 dark:border-amber-700 dark:bg-amber-950/40 dark:text-amber-200">
+            {websitePolicy.omitted} saved website {websitePolicy.omitted === 1 ? "entry is" : "entries are"} unsupported or beyond the 4,000-site limit and will not be enforced.
           </p>
         )}
 
