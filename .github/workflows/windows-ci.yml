@@ -22,6 +22,10 @@ jobs:
     steps:
       - name: Check out source
         uses: actions/checkout@v4
+        with:
+          # Do not leave the job token in the workspace for later steps,
+          # which run repository-controlled build/test code.
+          persist-credentials: false
 
       - name: Set up Node.js
         uses: actions/setup-node@v4

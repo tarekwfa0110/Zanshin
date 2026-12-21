@@ -33,6 +33,7 @@ This checklist is the manual complement to the Windows CI workflow. CI verifies 
 - [ ] Confirm rules clear after normal session end and expiry.
 - [ ] Restart the browser during an active session; confirm rules are restored.
 - [ ] Restart Zanshin during an active session; confirm the extension reconnects and reads the same session.
+- [ ] While a session is active and the browser stays open, stop the native messaging host process (`zanshin-native-host.exe`, e.g. via Task Manager); confirm the extension reports the disconnect, then reconnects on its own and restores the same session's website rules without reopening the browser.
 - [ ] Uninstall the native host and confirm the extension reports the disconnected state.
 - [ ] Confirm browser-internal pages remain accessible and understand that they are outside website enforcement.
 
