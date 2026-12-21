@@ -6,6 +6,7 @@ Built with [Tauri 2](https://tauri.app/) (Rust), React 19, TypeScript, Vite and 
 
 ## Prerequisites
 
+- Windows 10/11
 - Node.js 22+
 - Rust toolchain (stable) and Cargo
 - Tauri system dependencies for your OS (see the [Tauri prerequisites guide](https://tauri.app/start/prerequisites/))
@@ -28,18 +29,27 @@ npm run dev         # frontend only in the browser
 ## Build
 
 ```sh
-npm run tauri build
+npm run build                                      # frontend type-check and production build
+npm run tauri build -- --no-bundle                 # compile the desktop app without an installer
+cargo build --release --manifest-path src-tauri/Cargo.toml --bin zanshin-native-host
+npm run tauri build                                # create the configured Windows installer(s)
 ```
+
+The native messaging host is a separate executable and must be built and installed alongside the desktop app for browser enforcement.
 
 ## Tests and checks
 
+Run the same core checks used by the Windows CI workflow:
+
 ```sh
-cargo test --manifest-path src-tauri/Cargo.toml   # Rust unit tests
-cargo fmt --manifest-path src-tauri/Cargo.toml --check
-cargo clippy --manifest-path src-tauri/Cargo.toml -- -D warnings
-npx tsc --noEmit                                  # TypeScript type check
-npm run test:extension                            # Browser rule tests
+cargo fmt --manifest-path src-tauri/Cargo.toml --all -- --check
+cargo test --manifest-path src-tauri/Cargo.toml --all-targets
+cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+npm run build
+npm run test:extension
 ```
+
+Pull requests and pushes to `main` run these checks plus a Windows Tauri application build. See [Windows release checklist](docs/release-checklist.md) for the manual integration checks that CI cannot perform.
 
 ## Browser website enforcement (Windows)
 
