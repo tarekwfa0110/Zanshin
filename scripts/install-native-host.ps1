@@ -2,7 +2,6 @@ param(
     [Parameter(Mandatory = $true)]
     [string[]]$ExtensionId,
 
-    [Parameter(Mandatory = $true)]
     [string]$HostExecutablePath
 )
 
@@ -17,9 +16,26 @@ if ($ids.Count -eq 0) { throw "Provide at least one extension ID." }
 foreach ($id in $ids) {
     if ($id -notmatch '^[a-p]{32}$') { throw "Invalid Chromium extension ID: $id" }
 }
+
+if (-not $HostExecutablePath) {
+    $scriptDirectory = Split-Path -Parent $PSCommandPath
+    $candidates = @(
+        (Join-Path $scriptDirectory "zanshin-native-host.exe"),
+        (Join-Path (Split-Path -Parent $scriptDirectory) "zanshin-native-host.exe"),
+        (Join-Path $env:LOCALAPPDATA "Zanshin\zanshin-native-host.exe"),
+        (Join-Path $env:ProgramFiles "Zanshin\zanshin-native-host.exe"),
+        (Join-Path $scriptDirectory "..\src-tauri\target\release\zanshin-native-host.exe")
+    )
+    $HostExecutablePath = $candidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+    if (-not $HostExecutablePath) {
+        throw "Native host executable not found. Pass -HostExecutablePath, or install the Zanshin desktop app which bundles it."
+    }
+}
+
 if (-not (Test-Path -LiteralPath $HostExecutablePath -PathType Leaf)) {
     throw "Native host executable not found: $HostExecutablePath"
 }
+$HostExecutablePath = (Resolve-Path -LiteralPath $HostExecutablePath).Path
 
 New-Item -ItemType Directory -Force -Path $installDirectory | Out-Null
 Copy-Item -LiteralPath $HostExecutablePath -Destination $hostPath -Force

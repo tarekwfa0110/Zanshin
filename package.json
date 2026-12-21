@@ -8,6 +8,7 @@
     "preinstall": "node -e \"const e=process.env.npm_execpath||'';if(!e.includes('npm-cli.js')){console.error('This project uses npm. Install dependencies with npm.');process.exit(1)}\"",
     "dev": "vite",
     "build": "tsc && vite build",
+    "build:native-host": "cargo build --release --manifest-path src-tauri/Cargo.toml --bin zanshin-native-host",
     "preview": "vite preview",
     "tauri": "tauri",
     "test:extension": "node --test extension/tests/rules.test.mjs"
