@@ -58,7 +58,7 @@ Pull requests and pushes to `main` run these checks plus a Windows Tauri applica
 
 ## Browser website enforcement (Windows)
 
-Website enforcement uses the **Zanshin Focus Guard** Manifest V3 extension and a small native messaging host. The extension uses Chromium's Declarative Net Request API; it does not read page contents or browsing history. Chrome and Microsoft Edge are supported.
+Website enforcement uses the **Zanshin Focus Guard** Manifest V3 extension and a small native messaging host. The extension uses Chromium's Declarative Net Request API; it does not read page contents or browsing history. Chrome and Microsoft Edge are supported. When an activity has allowed websites, Zanshin exempts only validly signed Google Chrome and Microsoft Edge executables from app closing; lookalike executables remain subject to the allowed-app list. The exemption does not prove that website rules are active: Focus Guard must still be installed, connected, and applied to the browser profile in use.
 
 ### From an installed build
 
