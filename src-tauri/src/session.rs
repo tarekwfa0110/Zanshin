@@ -643,10 +643,13 @@ mod tests {
         assert!(decoded_with.contains("msedge.exe"));
         assert!(!decoded_with.contains("firefox.exe"));
         assert!(!decoded_with.contains("brave.exe"));
-        assert!(decoded_with.contains("Get-AuthenticodeSignature"));
-        assert!(decoded_with.contains("CN=Google LLC"));
-        assert!(decoded_with.contains("CN=Microsoft Corporation"));
-        assert!(decoded_with.contains("-and -not $_.trusted_browser"));
+
+        // The browser list is transported as base64 JSON, but the signature
+        // verification logic is part of the PowerShell script itself.
+        assert!(with.contains("Get-AuthenticodeSignature"));
+        assert!(with.contains("CN=Google LLC"));
+        assert!(with.contains("CN=Microsoft Corporation"));
+        assert!(with.contains("-and -not $_.trusted_browser"));
     }
 
     #[test]
