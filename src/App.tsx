@@ -1,11 +1,21 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { Link, useLocation } from "react-router-dom";
 import "./App.css";
-import FormModal from "./FormModal";
 import type { Activity } from "./Activity";
-import { Link } from "react-router-dom";
-import SessionControls from "./SessionControls";
+import ActivityDetailDialog from "./ActivityDetailDialog";
+import FormModal from "./FormModal";
 import SessionPrepDialog from "./SessionPrepDialog";
+import SessionView from "./SessionView";
+import TopBar from "./TopBar";
+import { ArrowIcon, PencilIcon, SearchIcon } from "./icons";
+import {
+  accessPreview,
+  categoryFor,
+  formatClock,
+  kanjiForCategory,
+  pad2,
+} from "./tatami";
 import { useActiveSession } from "./useActiveSession";
 
 function parseTypicalTimeToMinutes(value: string) {
@@ -42,14 +52,22 @@ function scoreActivity(activity: Activity) {
 }
 
 function App() {
+  const location = useLocation();
+  const isLibrary = location.pathname === "/all-activities";
+
   const [activities, setActivities] = useState<Activity[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [isModalOpen, setIsModalOpen] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
-  const [submitError, setSubmitError] = useState<string | null>(null);
+  const [formError, setFormError] = useState<string | null>(null);
+  const [chosenActivity, setChosenActivity] = useState<Activity | null>(null);
+  const [editorState, setEditorState] = useState<{ activity: Activity | null } | null>(null);
   const [prepActivity, setPrepActivity] = useState<Activity | null>(null);
-  const prepTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const [query, setQuery] = useState("");
+  const dialogReturnFocusRef = useRef<HTMLElement | null>(null);
+  const editRequestRef = useRef(0);
+
   const {
     activeSession,
     isConfirmingEnd,
@@ -58,7 +76,6 @@ function App() {
     enforcementHealthy,
     enforcementError,
     remainingSeconds,
-    remainingTime,
     sessionError,
     isStarting,
     startSession,
@@ -72,6 +89,18 @@ function App() {
       .finally(() => setIsLoading(false));
   }, []);
 
+  // Dialogs belong to the page they were opened from.
+  useEffect(() => {
+    editRequestRef.current += 1;
+    setChosenActivity(null);
+    setEditorState(null);
+    setPrepActivity(null);
+    setFormError(null);
+    setActionError(null);
+    setIsSubmitting(false);
+    window.scrollTo(0, 0);
+  }, [location.pathname]);
+
   const featuredActivities = useMemo(
     () =>
       [...activities]
@@ -80,21 +109,92 @@ function App() {
     [activities],
   );
 
-  const handleAddNewActivity = async (data: Omit<Activity, "id">) => {
+  const filteredActivities = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return activities;
+    return activities.filter((activity) => activity.name.toLowerCase().includes(q));
+  }, [activities, query]);
+
+  const totalSeconds = activeSession
+    ? Math.max(1, activeSession.ends_at - activeSession.started_at)
+    : 1;
+
+  const openDetail = (activity: Activity, trigger: HTMLElement | null) => {
+    dialogReturnFocusRef.current = trigger;
+    setActionError(null);
+    setChosenActivity(activity);
+  };
+
+  const openEditor = (activity: Activity | null, trigger?: HTMLElement | null) => {
+    if (trigger) dialogReturnFocusRef.current = trigger;
+    editRequestRef.current += 1;
+    setFormError(null);
+    setActionError(null);
+    setIsSubmitting(false);
+    setChosenActivity(null);
+    setEditorState({ activity });
+  };
+
+  const closeEditor = () => {
+    editRequestRef.current += 1;
+    setFormError(null);
+    setIsSubmitting(false);
+    setEditorState(null);
+  };
+
+  const requestStart = (activity: Activity) => {
+    setActionError(null);
+    setChosenActivity(null);
+    setPrepActivity(activity);
+  };
+
+  const handleSaveActivity = async (data: Omit<Activity, "id">) => {
+    if (!editorState) return;
+    const editingActivity = editorState.activity;
+    const requestId = ++editRequestRef.current;
+    setIsSubmitting(true);
+    setFormError(null);
     try {
-      setIsSubmitting(true);
-      setSubmitError(null);
-      const created = await invoke<Activity>("add_activity", { activity: data });
-      setActivities((current) => [...current, created]);
-      setIsModalOpen(false);
+      if (editingActivity) {
+        const updated = await invoke<Activity>("update_activity", {
+          id: editingActivity.id,
+          activity: { id: editingActivity.id, ...data },
+        });
+        if (editRequestRef.current !== requestId) return;
+        setActivities((current) =>
+          current.map((existing) => (existing.id === editingActivity.id ? updated : existing)),
+        );
+      } else {
+        const created = await invoke<Activity>("add_activity", { activity: data });
+        if (editRequestRef.current !== requestId) return;
+        setActivities((current) => [...current, created]);
+      }
+      setEditorState(null);
     } catch (error) {
-      setSubmitError(String(error));
+      if (editRequestRef.current === requestId) {
+        setFormError(String(error));
+      }
     } finally {
-      setIsSubmitting(false);
+      if (editRequestRef.current === requestId) {
+        setIsSubmitting(false);
+      }
+    }
+  };
+
+  const handleDeleteActivity = async (activity: Activity) => {
+    setActionError(null);
+    try {
+      await invoke("delete_activity", { id: activity.id });
+      setActivities((current) => current.filter((item) => item.id !== activity.id));
+      setChosenActivity((current) => (current && current.id === activity.id ? null : current));
+      setPrepActivity((current) => (current && current.id === activity.id ? null : current));
+    } catch (error) {
+      setActionError(String(error));
     }
   };
 
   const handleStartSession = async (activity: Activity) => {
+    setActionError(null);
     if (await startSession(activity)) {
       setPrepActivity(null);
       return;
@@ -110,248 +210,271 @@ function App() {
           : current,
       );
     } catch (error) {
-      setLoadError(String(error));
+      setActionError(String(error));
     }
   };
 
-  const totalSeconds = activeSession
-    ? Math.max(1, activeSession.ends_at - activeSession.started_at)
-    : 1;
-  const progressPercent = activeSession
-    ? Math.min(100, Math.max(0, Math.round(((totalSeconds - remainingSeconds) / totalSeconds) * 100)))
-    : 0;
+  const showGlobalActionError = Boolean(actionError) && !prepActivity && !chosenActivity;
+  const showGlobalSessionError =
+    Boolean(sessionError) && !prepActivity && !(activeSession && !isLibrary);
+  const hasPageAlerts = Boolean(loadError) || showGlobalActionError || showGlobalSessionError;
 
   return (
-    <main className="mx-auto flex min-h-screen max-w-5xl flex-col justify-center px-4 py-10 sm:px-6 lg:px-8">
-      {loadError && (
-        <p role="alert" className="mb-4 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">
-          Couldn't load activities: {loadError}
-        </p>
-      )}
-      {sessionError && !prepActivity && (
-        <p role="alert" className="mb-4 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">
-          {sessionError}
-        </p>
+    <>
+      <TopBar
+        page={isLibrary ? "activities" : "today"}
+        sessionActive={Boolean(activeSession)}
+      />
+
+      {hasPageAlerts && (
+        <div className="page-alerts">
+          {loadError && (
+            <p role="alert" className="callout alert">
+              Couldn't load activities: {loadError}
+            </p>
+          )}
+          {showGlobalActionError && (
+            <p role="alert" className="callout alert">
+              {actionError}
+            </p>
+          )}
+          {showGlobalSessionError && (
+            <p role="alert" className="callout alert">
+              {sessionError}
+            </p>
+          )}
+        </div>
       )}
 
-      {activeSession ? (
-        <section
-          className="rounded-3xl border border-blue-200 bg-white p-8 shadow-sm dark:border-blue-900/60 dark:bg-slate-900"
-          aria-live="polite"
-        >
-          <div className="flex flex-col gap-6 sm:flex-row sm:items-start sm:justify-between">
-            <div className="min-w-0">
-              <p className="text-xs font-semibold uppercase tracking-[0.2em] text-blue-600 dark:text-blue-300">
-                Focus session active
-              </p>
-              <h1 className="mt-2 text-3xl font-bold tracking-tight text-slate-900 dark:text-slate-100">
-                {activeSession.activity.name}
-              </h1>
-              <p className="mt-6 font-mono text-6xl font-semibold tabular-nums text-slate-900 dark:text-slate-100">
-                {remainingTime}
-              </p>
-              <div className="mt-4 h-2 w-full max-w-md overflow-hidden rounded-full bg-slate-100 dark:bg-slate-800">
-                <div
-                  className="h-full rounded-full bg-blue-600"
-                  style={{ width: `${progressPercent}%` }}
-                />
+      {!isLibrary ? (
+        activeSession ? (
+          <SessionView
+            activity={activeSession.activity}
+            remainingSeconds={remainingSeconds}
+            totalSeconds={totalSeconds}
+            enforcementSupported={enforcementSupported}
+            enforcementHealthy={enforcementHealthy}
+            enforcementError={enforcementError}
+            sessionError={sessionError}
+            isConfirmingEnd={isConfirmingEnd}
+            onRequestEnd={() => setIsConfirmingEnd(true)}
+            onCancelEnd={() => setIsConfirmingEnd(false)}
+            onConfirmEnd={() => void endSession()}
+          />
+        ) : (
+          <main className="home">
+            <div className="intro">
+              <i />
+              <p>Choose where you want to put your focus.</p>
+            </div>
+
+            {isLoading ? (
+              <p className="loading">Loading activities...</p>
+            ) : activities.length === 0 ? (
+              <div className="empty-home">
+                <span className="jp" aria-hidden="true">
+                  心
+                </span>
+                <h2>No activities yet</h2>
+                <p>Create your first activity to start focusing.</p>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={(event) => openEditor(null, event.currentTarget)}
+                >
+                  ＋ New activity
+                </button>
               </div>
-              {enforcementSupported ? (
-                enforcementHealthy ? (
-                  <p className="mt-3 text-sm text-slate-600 dark:text-slate-300">
-                    Apps outside this activity&apos;s allowed list are closed until the session ends.
-                  </p>
-                ) : enforcementError ? (
-                  <p
-                    role="alert"
-                    className="mt-3 rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-900 dark:border-amber-700 dark:bg-amber-950/40 dark:text-amber-200"
-                  >
-                    App blocking isn&apos;t running: {enforcementError} The timer continues; apps are
-                    not being blocked.
-                  </p>
-                ) : (
-                  <p className="mt-3 text-sm text-slate-600 dark:text-slate-300">
-                    Starting app blocking...
-                  </p>
-                )
-              ) : (
-                <p className="mt-3 text-sm text-slate-600 dark:text-slate-300">
-                  Timer-only session: app blocking isn&apos;t available on this platform.
-                </p>
-              )}
-              <div className="mt-4 flex flex-wrap gap-2">
-                {activeSession.activity.allowed_apps.length > 0 ? (
-                  activeSession.activity.allowed_apps.map((app) => (
-                    <span
-                      key={app}
-                      className="rounded-full bg-slate-100 px-3 py-1 text-xs font-medium text-slate-700 dark:bg-slate-800 dark:text-slate-200"
+            ) : (
+              <div className="scrolls">
+                {featuredActivities.map((activity, index) => {
+                  const category = categoryFor(activity.name);
+                  return (
+                    <button
+                      key={activity.id}
+                      type="button"
+                      className="scroll"
+                      onClick={(event) => openDetail(activity, event.currentTarget)}
                     >
-                      {app}
-                    </span>
-                  ))
-                ) : (
-                  <span className="text-xs text-amber-700 dark:text-amber-300">
-                    No apps allowed — every visible app will be closed.
-                  </span>
+                      <span className="kanji" aria-hidden="true">
+                        {kanjiForCategory(category)}
+                      </span>
+                      <div className="sc-top">
+                        <span className="cat">{category}</span>
+                        <span className="no">{pad2(index + 1)}</span>
+                      </div>
+                      <h2>{activity.name}</h2>
+                      <p className="note">{accessPreview(activity)}</p>
+                      <div className="sc-foot">
+                        <span className="time">{activity.typical_time}</span>
+                        <span className="dot" />
+                        <span className="dur">{activity.duration_minutes} min</span>
+                        <span className="arrow">
+                          <ArrowIcon />
+                        </span>
+                      </div>
+                    </button>
+                  );
+                })}
+                {activities.length < 3 && (
+                  <button
+                    type="button"
+                    className="addcard"
+                    onClick={(event) => openEditor(null, event.currentTarget)}
+                  >
+                    <span aria-hidden="true">＋</span>
+                    <strong>Add an activity</strong>
+                  </button>
                 )}
               </div>
-            </div>
-            <SessionControls
-              isConfirmingEnd={isConfirmingEnd}
-              onRequestEnd={() => setIsConfirmingEnd(true)}
-              onCancelEnd={() => setIsConfirmingEnd(false)}
-              onConfirmEnd={() => void endSession()}
-            />
-          </div>
-        </section>
+            )}
+          </main>
+        )
       ) : (
-        <>
-          <div className="mb-8 text-center">
-            <p className="mb-2 text-xs font-semibold uppercase tracking-[0.2em] text-blue-600 dark:text-blue-300">
-              Zanshin
-            </p>
-            <h1 className="text-3xl font-bold tracking-tight text-slate-900 dark:text-slate-100 sm:text-4xl">
-              What will you focus on?
-            </h1>
-            <p className="mt-2 text-sm text-slate-600 dark:text-slate-300">
-              Pick one of your recommended activities to start a focus session.
-            </p>
+        <main className="library">
+          <div className="lib-head">
+            <h1>Activities</h1>
+            <button
+              type="button"
+              className="btn"
+              onClick={(event) => openEditor(null, event.currentTarget)}
+            >
+              ＋ New activity
+            </button>
+          </div>
+
+          {activeSession && (
+            <div className="session-strip">
+              <span className="s-top">
+                <i />
+                Session in progress
+              </span>
+              <span className="strip-name">{activeSession.activity.name}</span>
+              <span className="strip-time">{formatClock(remainingSeconds)}</span>
+              <Link to="/" className="textlink">
+                View session
+              </Link>
+            </div>
+          )}
+
+          <div className="searchwrap">
+            <SearchIcon />
+            <input
+              id="search"
+              className="search"
+              type="text"
+              placeholder="Search activities"
+              aria-label="Search activities"
+              value={query}
+              onChange={(event) => setQuery(event.target.value)}
+            />
           </div>
 
           {isLoading ? (
-            <p className="text-center text-sm text-slate-500">Loading activities...</p>
-          ) : activities.length === 0 ? (
-            <div className="rounded-2xl border border-dashed border-slate-300 bg-white/80 px-6 py-12 text-center shadow-sm dark:border-slate-700 dark:bg-slate-900/60">
-              <h2 className="text-lg font-semibold text-slate-900 dark:text-slate-100">
-                No activities yet
-              </h2>
-              <p className="mt-2 text-sm text-slate-600 dark:text-slate-300">
-                Create your first activity to start focusing.
-              </p>
+            <p className="loading">Loading activities...</p>
+          ) : (
+            <div className="grid">
+              {filteredActivities.length === 0 ? (
+                <p className="empty">
+                  {activities.length === 0
+                    ? "No activities yet. Add your first activity to begin."
+                    : `Nothing here matches “${query.trim()}”.`}
+                </p>
+              ) : (
+                filteredActivities.map((activity) => {
+                  const category = categoryFor(activity.name);
+                  const position = activities.findIndex((item) => item.id === activity.id);
+                  return (
+                    <article key={activity.id} className="sheetcard">
+                      <div className="scard-top">
+                        <span className="cat">
+                          <i />
+                          {category}
+                        </span>
+                        <span className="no">{pad2(position + 1)}</span>
+                      </div>
+                      <h2>
+                        <button
+                          type="button"
+                          className="sheetcard-open"
+                          onClick={(event) => openDetail(activity, event.currentTarget)}
+                        >
+                          {activity.name}
+                        </button>
+                      </h2>
+                      <div className="scard-foot">
+                        <span className="t">{activity.typical_time}</span>
+                        <span>{activity.duration_minutes} min</span>
+                        <button
+                          type="button"
+                          className="pen"
+                          title="Edit activity"
+                          aria-label={`Edit ${activity.name}`}
+                          onClick={(event) => openEditor(activity, event.currentTarget)}
+                        >
+                          <PencilIcon />
+                        </button>
+                      </div>
+                    </article>
+                  );
+                })
+              )}
               <button
                 type="button"
-                onClick={() => {
-                  setSubmitError(null);
-                  setIsModalOpen(true);
-                }}
-                className="mt-4 inline-flex items-center justify-center rounded-full bg-slate-900 px-5 py-2.5 text-sm font-medium text-white shadow-sm transition hover:bg-slate-800 dark:bg-blue-500 dark:text-slate-950 dark:hover:bg-blue-400"
+                className="addcard"
+                onClick={(event) => openEditor(null, event.currentTarget)}
               >
-                Add new activity
+                <span aria-hidden="true">＋</span>
+                <strong>Add an activity</strong>
               </button>
             </div>
-          ) : (
-            <section className="grid gap-4 md:grid-cols-3">
-              {featuredActivities.map((activity) => (
-                <button
-                  key={activity.id}
-                  type="button"
-                  onClick={(event) => {
-                    prepTriggerRef.current = event.currentTarget;
-                    setPrepActivity(activity);
-                  }}
-                  className="group flex flex-col items-start rounded-2xl border border-slate-200 bg-white p-6 text-left shadow-sm transition hover:-translate-y-0.5 hover:border-blue-400 hover:shadow-md focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 dark:border-slate-700 dark:bg-slate-900 dark:hover:border-blue-500"
-                >
-                  <div className="flex w-full items-start justify-between gap-3">
-                    <h2 className="text-xl font-semibold text-slate-900 dark:text-slate-100">
-                      {activity.name}
-                    </h2>
-                    <span className="rounded-full bg-blue-50 px-3 py-1 text-xs font-semibold text-blue-700 dark:bg-blue-500/15 dark:text-blue-300">
-                      {activity.duration_minutes} min
-                    </span>
-                  </div>
-                  <p className="mt-2 text-sm text-slate-600 dark:text-slate-300">
-                    Usual time: {activity.typical_time}
-                  </p>
-                  <div className="mt-4 flex flex-wrap items-center gap-2">
-                    {activity.allowed_apps.length > 0 ? (
-                      <>
-                        {activity.allowed_apps.slice(0, 3).map((app) => (
-                          <span
-                            key={app}
-                            className="rounded-full bg-slate-100 px-2.5 py-0.5 text-xs font-medium text-slate-700 dark:bg-slate-800 dark:text-slate-200"
-                          >
-                            {app}
-                          </span>
-                        ))}
-                        {activity.allowed_apps.length > 3 && (
-                          <span className="text-xs text-slate-500 dark:text-slate-400">
-                            +{activity.allowed_apps.length - 3}
-                          </span>
-                        )}
-                      </>
-                    ) : (
-                      <span className="text-xs text-amber-700 dark:text-amber-300">
-                        No apps allowed
-                      </span>
-                    )}
-                  </div>
-                  <span className="mt-6 inline-flex items-center gap-1 text-sm font-medium text-blue-600 dark:text-blue-300">
-                    Choose <span aria-hidden="true">→</span>
-                  </span>
-                </button>
-              ))}
-              {activities.length < 3 && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSubmitError(null);
-                    setIsModalOpen(true);
-                  }}
-                  className="flex min-h-40 flex-col items-center justify-center gap-1 rounded-2xl border border-dashed border-slate-300 bg-white/60 p-6 text-sm font-medium text-slate-600 transition hover:border-blue-400 hover:text-blue-600 dark:border-slate-700 dark:bg-slate-900/40 dark:text-slate-300 dark:hover:border-blue-500 dark:hover:text-blue-300"
-                >
-                  <span aria-hidden="true" className="text-2xl leading-none">
-                    +
-                  </span>
-                  Add another activity
-                </button>
-              )}
-            </section>
           )}
-        </>
+        </main>
       )}
 
-      <div className="mt-8 flex flex-col gap-3 sm:flex-row sm:justify-center">
-        <Link
-          to="/all-activities"
-          className="inline-flex items-center justify-center rounded-full border border-slate-300 bg-white px-5 py-2.5 text-sm font-medium text-slate-700 shadow-sm transition hover:border-slate-400 hover:text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 dark:hover:border-slate-600 dark:hover:text-white"
-        >
-          Manage activities
-        </Link>
-        {activities.length > 0 && (
-          <button
-            type="button"
-            onClick={() => {
-              setSubmitError(null);
-              setIsModalOpen(true);
-            }}
-            className="inline-flex items-center justify-center rounded-full bg-slate-900 px-5 py-2.5 text-sm font-medium text-white shadow-sm transition hover:bg-slate-800 dark:bg-blue-500 dark:text-slate-950 dark:hover:bg-blue-400"
-          >
-            Add new activity
-          </button>
-        )}
-      </div>
+      {chosenActivity && (
+        <ActivityDetailDialog
+          activity={chosenActivity}
+          isSessionActive={Boolean(activeSession)}
+          error={actionError}
+          onClose={() => {
+            setActionError(null);
+            setChosenActivity(null);
+          }}
+          onEdit={() => openEditor(chosenActivity)}
+          onDelete={() => void handleDeleteActivity(chosenActivity)}
+          onStart={() => requestStart(chosenActivity)}
+          returnFocusRef={dialogReturnFocusRef}
+        />
+      )}
 
       {prepActivity && (
         <SessionPrepDialog
           activity={prepActivity}
           enforcementSupported={enforcementSupported}
           isStarting={isStarting}
-          error={sessionError}
-          onClose={() => setPrepActivity(null)}
+          error={[sessionError, actionError].filter(Boolean).join(" ") || null}
+          onClose={() => {
+            setActionError(null);
+            setPrepActivity(null);
+          }}
           onStart={() => void handleStartSession(prepActivity)}
-          returnFocusRef={prepTriggerRef}
+          returnFocusRef={dialogReturnFocusRef}
         />
       )}
 
-      {isModalOpen && (
+      {editorState && (
         <FormModal
-          onSubmit={handleAddNewActivity}
+          key={editorState.activity?.id ?? "new"}
           isSubmitting={isSubmitting}
-          onClose={() => setIsModalOpen(false)}
-          error={submitError}
+          onSubmit={handleSaveActivity}
+          defaultValues={editorState.activity ?? undefined}
+          onClose={closeEditor}
+          error={formError}
+          returnFocusRef={dialogReturnFocusRef}
         />
       )}
-    </main>
+    </>
   );
 }
 
