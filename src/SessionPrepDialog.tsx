@@ -114,7 +114,7 @@ export default function SessionPrepDialog({
           in Chrome or Edge. Allowed domains include their subdomains.
           {activity.allowed_websites.length > 0 &&
             enforcementSupported &&
-            " Chrome and Edge stay open during the session when they have allowed websites; destinations are restricted only when Focus Guard is installed and connected in the profile you use."}
+            " Official, validly signed Chrome and Edge stay open during the session when they have allowed websites; destinations are restricted only when Focus Guard is installed and connected in the profile you use."}
         </p>
       </div>
 
