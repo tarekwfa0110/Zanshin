@@ -206,13 +206,10 @@ export function useActiveSession() {
       const outcome = await invoke<ReopenOutcome>("reopen_closed_apps", {
         batchId: closedBatchId,
       });
-      // Entries that failed to relaunch stay listed for retry/dismiss,
-      // paired with the backend's current batch id for the merged list.
-      setClosedBatchId(outcome.batch_id);
-      setClosedApps(outcome.failed);
-      if (outcome.failed.length === 0) {
-        await fetchClosedApps();
-      }
+      // Apply the backend's merged snapshot so the displayed list and the
+      // batch id always describe the same version, including any entries
+      // that failed to relaunch.
+      applyClosedBatch({ batch_id: outcome.batch_id, apps: outcome.apps });
     } catch {
       // The displayed batch changed underneath us; adopt the current one.
       await fetchClosedApps();
@@ -222,10 +219,10 @@ export function useActiveSession() {
   const dismissClosedApps = async () => {
     try {
       await invoke("dismiss_closed_apps", { batchId: closedBatchId });
-      setClosedApps([]);
     } catch {
-      await fetchClosedApps();
+      // The displayed batch changed underneath us; adopt the current one.
     }
+    await fetchClosedApps();
   };
 
   const healthForActiveSession =

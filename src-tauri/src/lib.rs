@@ -8,14 +8,7 @@ pub fn canonicalize_allowed_websites(entries: &[String]) -> Vec<String> {
 struct ActivityStorageLock(Mutex<()>);
 struct FocusSessionLock(Mutex<()>);
 struct EnforcementHealthState(Mutex<EnforcementHealth>);
-#[derive(Clone, Default)]
-struct RecoveryData {
-    batch_id: u64,
-    apps: Vec<ClosedApp>,
-}
-struct ClosedAppsState(Mutex<RecoveryData>);
-
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 struct ClosedAppsSnapshot {
     batch_id: u64,
     apps: Vec<ClosedApp>,
@@ -24,6 +17,7 @@ struct ClosedAppsSnapshot {
 #[derive(Clone, serde::Serialize)]
 struct ReopenOutcome {
     batch_id: u64,
+    apps: Vec<ClosedApp>,
     launched: usize,
     failed: Vec<ClosedApp>,
 }
@@ -57,7 +51,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
         Mutex,
     },
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 use tauri::{AppHandle, Manager, State};
 
@@ -531,16 +525,75 @@ fn reconcile_pending_exits(
     app: &AppHandle,
     pending: &mut session::PendingProcesses,
     closed: &mut Vec<ClosedApp>,
-) {
+) -> Result<(), String> {
     #[cfg(windows)]
     {
+        if pending.is_empty() {
+            return Ok(());
+        }
         let identities: Vec<(u32, i64)> = pending.keys().copied().collect();
         let mut runner = ReadOnlyIdentityRunner { app };
-        let _ = session::confirm_pending_exits(pending, closed, &identities, false, &mut runner);
+        session::confirm_pending_exits(pending, closed, &identities, false, &mut runner)
+            .map(|_| ())
+            .map_err(|error| match error {
+                RunnerError::SessionInactive => "Process exit checks are unavailable.".to_string(),
+                RunnerError::Failed(message) => message,
+            })
     }
     #[cfg(not(windows))]
     {
         let _ = (app, pending, closed);
+        Ok(())
+    }
+}
+
+/// Confirm exits for everything still pending at a session teardown, then
+/// move the unresolved identities into the read-only retry backlog. The
+/// backlog only performs identity checks (no close or kill), so an app
+/// that exits after the session ended still reaches the recovery list.
+fn teardown_pending(
+    app: &AppHandle,
+    pending: &mut session::PendingProcesses,
+    closed: &mut Vec<ClosedApp>,
+    backlog: &mut session::PendingProcesses,
+) -> Option<String> {
+    let mut errors: Vec<String> = Vec::new();
+    if let Err(error) = reconcile_pending_exits(app, pending, closed) {
+        errors.push(format!("Could not confirm closed apps: {error}"));
+    }
+    backlog.extend(pending.drain());
+    match publish_closed_apps(app, closed) {
+        // Only clear the buffer once the records are durably written; on
+        // failure the next pass retries the same entries.
+        Ok(()) => closed.clear(),
+        Err(error) => errors.push(format!("Could not save closed apps: {error}")),
+    }
+    if errors.is_empty() {
+        None
+    } else {
+        Some(errors.join("; "))
+    }
+}
+
+/// Retry the teardown backlog with read-only identity checks and publish
+/// whatever is now confirmed gone.
+fn retry_recovery_backlog(
+    app: &AppHandle,
+    backlog: &mut session::PendingProcesses,
+    closed: &mut Vec<ClosedApp>,
+) -> Option<String> {
+    let mut errors: Vec<String> = Vec::new();
+    if let Err(error) = reconcile_pending_exits(app, backlog, closed) {
+        errors.push(format!("Could not confirm closed apps: {error}"));
+    }
+    match publish_closed_apps(app, closed) {
+        Ok(()) => closed.clear(),
+        Err(error) => errors.push(format!("Could not save closed apps: {error}")),
+    }
+    if errors.is_empty() {
+        None
+    } else {
+        Some(errors.join("; "))
     }
 }
 
@@ -548,65 +601,64 @@ fn closed_apps_file(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(app_data_dir(app)?.join("closed_apps.json"))
 }
 
-fn persist_closed_apps(app: &AppHandle, data: &RecoveryData) -> Result<(), String> {
+/// Cross-process lock for the recovery list. Every read or mutation takes
+/// it, so two desktop instances sharing the app-data directory cannot
+/// overwrite or resurrect each other's batches.
+fn acquire_recovery_lock(app: &AppHandle) -> Result<File, String> {
+    let path = app_data_dir(app)?.join("closed_apps.lock");
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&path)
+        .map_err(|error| format!("Failed to open closed-app lock: {error}"))?;
+    file.lock_exclusive()
+        .map_err(|error| format!("Failed to lock the closed-app list: {error}"))?;
+    Ok(file)
+}
+
+fn read_closed_apps(app: &AppHandle) -> Result<ClosedAppsSnapshot, String> {
     let path = closed_apps_file(app)?;
-    if data.apps.is_empty() {
-        return match fs::remove_file(&path) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(format!("Failed to clear closed-app list: {error}")),
-        };
+    match fs::read_to_string(&path) {
+        Ok(contents) => serde_json::from_str::<ClosedAppsSnapshot>(&contents)
+            .map_err(|error| format!("closed_apps.json contains invalid data: {error}")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Ok(ClosedAppsSnapshot::default())
+        }
+        Err(error) => Err(format!("Failed to read closed_apps.json: {error}")),
     }
-    let snapshot = ClosedAppsSnapshot {
-        batch_id: data.batch_id,
-        apps: data.apps.clone(),
-    };
-    let bytes = serde_json::to_vec(&snapshot)
+}
+
+fn persist_closed_apps(app: &AppHandle, data: &ClosedAppsSnapshot) -> Result<(), String> {
+    let path = closed_apps_file(app)?;
+    // Always write, even when empty: the file carries the monotonic batch
+    // id, which must never reset to an earlier value after a dismissal.
+    let bytes = serde_json::to_vec(data)
         .map_err(|error| format!("Failed to serialize closed-app list: {error}"))?;
     write_atomically(&path, &bytes)
 }
 
-/// Merge newly confirmed closures into the retained recovery list and
-/// persist it. Merging (rather than replacing) means a partial publish
-/// can never discard history from an earlier pass, and the list survives
-/// an app restart until the UI explicitly reopens or dismisses it.
+/// Merge newly confirmed closures into the on-disk recovery list and
+/// persist it. The disk copy is authoritative and re-read under the
+/// cross-process lock, so a publish never discards entries another
+/// instance wrote. The list survives an app restart until the UI
+/// explicitly reopens or dismisses it.
 fn publish_closed_apps(app: &AppHandle, closed: &[ClosedApp]) -> Result<(), String> {
     if closed.is_empty() {
         return Ok(());
     }
-    let managed = app.state::<ClosedAppsState>();
-    let mut state = managed
-        .0
-        .lock()
-        .map_err(|_| "Closed-app list is unavailable.".to_string())?;
-    let before = state.apps.len();
+    let _recovery_lock = acquire_recovery_lock(app)?;
+    let mut data = read_closed_apps(app)?;
+    let before = data.apps.len();
     for entry in closed {
-        session::record_closed_app(&mut state.apps, entry.clone());
+        session::record_closed_app(&mut data.apps, entry.clone());
     }
-    if state.apps.len() == before {
+    if data.apps.len() == before {
         return Ok(());
     }
-    state.batch_id += 1;
-    // In-memory state is already updated; if persisting fails the caller
-    // surfaces the error and the next publish retries the same list.
-    persist_closed_apps(app, &state)
-}
-
-fn load_closed_apps(app: &AppHandle) {
-    let Ok(path) = closed_apps_file(app) else {
-        return;
-    };
-    let Ok(contents) = fs::read_to_string(&path) else {
-        return;
-    };
-    if let Ok(snapshot) = serde_json::from_str::<ClosedAppsSnapshot>(&contents) {
-        if let Ok(mut state) = app.state::<ClosedAppsState>().0.lock() {
-            *state = RecoveryData {
-                batch_id: snapshot.batch_id,
-                apps: snapshot.apps,
-            };
-        }
-    }
+    data.batch_id += 1;
+    persist_closed_apps(app, &data)
 }
 
 fn publish_pending_closures(app: &AppHandle, pending: &session::PendingProcesses) {
@@ -644,75 +696,68 @@ fn get_pending_closures(
 }
 
 #[tauri::command]
-fn get_closed_apps(state: State<'_, ClosedAppsState>) -> Result<ClosedAppsSnapshot, String> {
-    state
-        .0
-        .lock()
-        .map(|data| ClosedAppsSnapshot {
-            batch_id: data.batch_id,
-            apps: data.apps.clone(),
-        })
-        .map_err(|_| "Closed-app list is unavailable.".to_string())
+fn get_closed_apps(app: AppHandle) -> Result<ClosedAppsSnapshot, String> {
+    let _recovery_lock = acquire_recovery_lock(&app)?;
+    read_closed_apps(&app)
 }
 
 #[tauri::command]
-fn dismiss_closed_apps(
-    app: AppHandle,
-    state: State<'_, ClosedAppsState>,
-    batch_id: u64,
-) -> Result<(), String> {
-    let mut guard = state
-        .0
-        .lock()
-        .map_err(|_| "Closed-app list is unavailable.".to_string())?;
-    if guard.batch_id != batch_id {
+fn dismiss_closed_apps(app: AppHandle, batch_id: u64) -> Result<(), String> {
+    let _recovery_lock = acquire_recovery_lock(&app)?;
+    let mut data = read_closed_apps(&app)?;
+    if data.batch_id != batch_id {
         return Err("The closed-app list changed; review the updated list.".to_string());
     }
-    let dismissed = std::mem::take(&mut guard.apps);
-    guard.batch_id += 1;
-    if let Err(error) = persist_closed_apps(&app, &guard) {
-        // Roll back so the dismissal can be retried against the same list.
-        guard.apps = dismissed;
-        guard.batch_id += 1;
-        return Err(error);
-    }
+    data.apps.clear();
+    data.batch_id += 1;
+    persist_closed_apps(&app, &data)?;
     Ok(())
 }
 
 #[tauri::command]
-fn reopen_closed_apps(
-    app: AppHandle,
-    state: State<'_, ClosedAppsState>,
-    batch_id: u64,
-) -> Result<ReopenOutcome, String> {
-    // Never launch apps into a live session that disallows them.
-    {
-        let session_lock = app.state::<FocusSessionLock>();
-        let _guard = session_lock
-            .0
-            .lock()
-            .map_err(|_| "Session state is unavailable.".to_string())?;
-        let _store_lock = acquire_store_lock(&app)?;
-        let path = active_session_file(&app)?;
-        if let Ok(Some(active)) = read_active_session(&path) {
-            if active.ends_at > unix_now() {
-                return Err(
-                    "A focus session is active; end it before reopening closed apps.".to_string(),
-                );
-            }
+fn reopen_closed_apps(app: AppHandle, batch_id: u64) -> Result<ReopenOutcome, String> {
+    // Hold the session, store, and recovery locks for the whole operation.
+    // A concurrent Start (in this or another instance) cannot commit a
+    // successor session between the check and the launches, and no other
+    // process can mutate the recovery list meanwhile.
+    let session_lock = app.state::<FocusSessionLock>();
+    let _session_guard = session_lock
+        .0
+        .lock()
+        .map_err(|_| "Session state is unavailable.".to_string())?;
+    let _store_lock = acquire_store_lock(&app)?;
+    let _recovery_lock = acquire_recovery_lock(&app)?;
+
+    let path = active_session_file(&app)?;
+    match read_active_session(&path) {
+        Ok(Some(active)) if active.ends_at > unix_now() => {
+            return Err(
+                "A focus session is active; end it before reopening closed apps.".to_string(),
+            );
+        }
+        Ok(_) => {}
+        Err(ReadActiveSessionError::Invalid(error)) => {
+            eprintln!("Ignoring invalid active session file: {error}");
+        }
+        // Fail closed: an unreadable session file must never grant launch
+        // authority to recovery.
+        Err(ReadActiveSessionError::Io(error)) => {
+            return Err(format!(
+                "Could not verify the focus session before reopening apps: {error}"
+            ));
         }
     }
-    let closed: Vec<ClosedApp> = {
-        let mut guard = state
-            .0
-            .lock()
-            .map_err(|_| "Closed-app list is unavailable.".to_string())?;
-        if guard.batch_id != batch_id {
-            return Err("The closed-app list changed; review the updated list.".to_string());
-        }
-        guard.batch_id += 1;
-        std::mem::take(&mut guard.apps)
-    };
+
+    let mut data = read_closed_apps(&app)?;
+    if data.batch_id != batch_id {
+        return Err("The closed-app list changed; review the updated list.".to_string());
+    }
+    let closed = std::mem::take(&mut data.apps);
+    data.batch_id += 1;
+    // Persist the removal before launching so a crash cannot offer the
+    // same app again (and launch it twice) from a stale batch.
+    persist_closed_apps(&app, &data)?;
+
     let mut launched = 0;
     let mut failed: Vec<ClosedApp> = Vec::new();
     for entry in &closed {
@@ -736,36 +781,74 @@ fn reopen_closed_apps(
             failed.push(entry.clone());
         }
     }
-    // Merge failures back into whatever list is current now (the monitor
-    // may have published new entries while launches were running), and
-    // report the resulting batch id so the UI acts on this exact list.
-    // Successfully launched apps are gone from the list, so a retry after
-    // a persistence failure never relaunches them again.
-    let result_batch_id = {
-        let mut guard = state
-            .0
-            .lock()
-            .map_err(|_| "Closed-app list is unavailable.".to_string())?;
+
+    // Failures stay eligible for retry or dismissal. Advance the version
+    // again because the list changed after the removal above, so a
+    // snapshot another reader already holds cannot authorize acting on
+    // entries it never saw.
+    if !failed.is_empty() {
         for entry in &failed {
-            session::record_closed_app(&mut guard.apps, entry.clone());
+            session::record_closed_app(&mut data.apps, entry.clone());
         }
-        persist_closed_apps(&app, &guard)?;
-        guard.batch_id
-    };
+        data.batch_id += 1;
+        persist_closed_apps(&app, &data)?;
+    }
+
     Ok(ReopenOutcome {
-        batch_id: result_batch_id,
+        batch_id: data.batch_id,
+        apps: data.apps,
         launched,
         failed,
     })
 }
 
+const RECOVERY_BACKLOG_RETRY: Duration = Duration::from_secs(10);
+const RECOVERY_BACKLOG_WINDOW: Duration = Duration::from_secs(300);
+
 fn start_session_monitor(app: AppHandle) {
     std::thread::spawn(move || {
         let mut pending_processes: session::PendingProcesses = HashMap::new();
         let mut closed_this_session: Vec<ClosedApp> = Vec::new();
+        // Identities whose exit could not be confirmed before their session
+        // ended. Retried with read-only identity checks only; the backlog
+        // never closes or kills anything.
+        let mut recovery_backlog: session::PendingProcesses = HashMap::new();
+        let mut backlog_until: Option<Instant> = None;
+        let mut last_backlog_retry: Option<Instant> = None;
         let mut last_session_id: Option<String> = None;
         loop {
             std::thread::sleep(Duration::from_secs(2));
+
+            if recovery_backlog.is_empty() {
+                backlog_until = None;
+            } else {
+                match backlog_until {
+                    None => {
+                        backlog_until = Some(Instant::now() + RECOVERY_BACKLOG_WINDOW);
+                    }
+                    Some(until) if Instant::now() >= until => {
+                        // These instances stayed alive well past the
+                        // session; stop probing them in the background.
+                        recovery_backlog.clear();
+                        backlog_until = None;
+                    }
+                    Some(_) => {}
+                }
+            }
+
+            let backlog_due = !recovery_backlog.is_empty()
+                && match last_backlog_retry {
+                    Some(last) => last.elapsed() >= RECOVERY_BACKLOG_RETRY,
+                    None => true,
+                };
+            if backlog_due {
+                last_backlog_retry = Some(Instant::now());
+                if let Some(error) =
+                    retry_recovery_backlog(&app, &mut recovery_backlog, &mut closed_this_session)
+                {
+                    eprintln!("Closed-app recovery backlog: {error}");
+                }
+            }
 
             // Only hold the session lock while reading or updating the persisted
             // session; enforcement shells out to PowerShell and can take seconds.
@@ -814,81 +897,68 @@ fn start_session_monitor(app: AppHandle) {
                     Ok(Some(active)) => {
                         if active.ends_at <= unix_now() {
                             let expired_session_id = active.session_id.clone();
-                            reconcile_pending_exits(
+                            let teardown_error = teardown_pending(
                                 &app,
                                 &mut pending_processes,
                                 &mut closed_this_session,
+                                &mut recovery_backlog,
                             );
                             publish_pending_closures(&app, &HashMap::new());
-                            let publish_result = publish_closed_apps(&app, &closed_this_session);
-                            closed_this_session.clear();
-                            pending_processes.clear();
                             last_session_id = None;
-                            if let Err(error) = write_active_session(&path, None) {
-                                set_enforcement_health(
-                                    &app,
-                                    EnforcementHealth {
-                                        session_id: Some(active.session_id),
-                                        healthy: false,
-                                        error: Some(error),
-                                    },
-                                );
-                            } else {
-                                set_enforcement_health(&app, EnforcementHealth::default());
-                            }
-                            if let Err(error) = publish_result {
-                                set_enforcement_health(
+                            let write_error = write_active_session(&path, None).err();
+                            let error = match (write_error, teardown_error) {
+                                (Some(write), Some(teardown)) => {
+                                    Some(format!("{write}; {teardown}"))
+                                }
+                                (Some(write), None) => Some(write),
+                                (None, Some(teardown)) => Some(teardown),
+                                (None, None) => None,
+                            };
+                            match error {
+                                Some(error) => set_enforcement_health(
                                     &app,
                                     EnforcementHealth {
                                         session_id: Some(expired_session_id),
                                         healthy: false,
                                         error: Some(error),
                                     },
-                                );
+                                ),
+                                None => set_enforcement_health(&app, EnforcementHealth::default()),
                             }
                             continue;
                         }
                         active
                     }
                     Ok(None) => {
-                        reconcile_pending_exits(
+                        let teardown_error = teardown_pending(
                             &app,
                             &mut pending_processes,
                             &mut closed_this_session,
+                            &mut recovery_backlog,
                         );
                         publish_pending_closures(&app, &HashMap::new());
-                        let publish_result = publish_closed_apps(&app, &closed_this_session);
-                        closed_this_session.clear();
-                        pending_processes.clear();
                         last_session_id = None;
-                        set_enforcement_health(&app, EnforcementHealth::default());
-                        if let Err(error) = publish_result {
-                            set_enforcement_health(
-                                &app,
-                                EnforcementHealth {
-                                    session_id: None,
-                                    healthy: false,
-                                    error: Some(error),
-                                },
-                            );
-                        }
+                        set_enforcement_health(
+                            &app,
+                            EnforcementHealth {
+                                session_id: None,
+                                healthy: false,
+                                error: teardown_error,
+                            },
+                        );
                         continue;
                     }
                     Err(error) => {
-                        reconcile_pending_exits(
+                        let teardown_error = teardown_pending(
                             &app,
                             &mut pending_processes,
                             &mut closed_this_session,
+                            &mut recovery_backlog,
                         );
                         publish_pending_closures(&app, &HashMap::new());
-                        let publish_result = publish_closed_apps(&app, &closed_this_session);
-                        closed_this_session.clear();
-                        pending_processes.clear();
-                        let message = match publish_result {
-                            Ok(()) => error.to_string(),
-                            Err(publish_error) => {
-                                format!("{error}; failed to save closed-app list: {publish_error}")
-                            }
+                        let message = match teardown_error {
+                            Some(teardown) => format!("{error}; {teardown}"),
+                            None => error.to_string(),
                         };
                         set_enforcement_health(
                             &app,
@@ -904,18 +974,20 @@ fn start_session_monitor(app: AppHandle) {
             };
 
             if last_session_id.as_deref() != Some(active.session_id.as_str()) {
-                reconcile_pending_exits(&app, &mut pending_processes, &mut closed_this_session);
+                let teardown_error = teardown_pending(
+                    &app,
+                    &mut pending_processes,
+                    &mut closed_this_session,
+                    &mut recovery_backlog,
+                );
                 publish_pending_closures(&app, &HashMap::new());
-                let publish_result = publish_closed_apps(&app, &closed_this_session);
-                closed_this_session.clear();
-                pending_processes.clear();
                 last_session_id = Some(active.session_id.clone());
                 set_enforcement_health(
                     &app,
                     EnforcementHealth {
                         session_id: Some(active.session_id.clone()),
                         healthy: false,
-                        error: publish_result.as_ref().err().cloned(),
+                        error: teardown_error,
                     },
                 );
             }
@@ -953,11 +1025,19 @@ fn start_session_monitor(app: AppHandle) {
                 &mut on_pending_change,
                 &mut runner,
             );
+            // Publish confirmed closures after every pass so a restart
+            // cannot lose them while the session is still running. Keep
+            // the buffer on write failure so the next pass retries it.
+            let publish_result = publish_closed_apps(&app, &closed_this_session);
+            if publish_result.is_ok() {
+                closed_this_session.clear();
+            }
+            let session_id = active.session_id;
             match outcome {
                 Ok(EnforcementOutcome::Completed) => set_enforcement_health(
                     &app,
                     EnforcementHealth {
-                        session_id: Some(active.session_id),
+                        session_id: Some(session_id.clone()),
                         healthy: true,
                         error: None,
                     },
@@ -966,11 +1046,21 @@ fn start_session_monitor(app: AppHandle) {
                 Err(error) => set_enforcement_health(
                     &app,
                     EnforcementHealth {
-                        session_id: Some(active.session_id),
+                        session_id: Some(session_id.clone()),
                         healthy: false,
                         error: Some(error),
                     },
                 ),
+            }
+            if let Err(error) = publish_result {
+                set_enforcement_health(
+                    &app,
+                    EnforcementHealth {
+                        session_id: Some(session_id),
+                        healthy: false,
+                        error: Some(format!("Could not save closed apps: {error}")),
+                    },
+                );
             }
         }
     });
@@ -984,10 +1074,8 @@ pub fn run() {
         .manage(EnforcementHealthState(Mutex::new(
             EnforcementHealth::default(),
         )))
-        .manage(ClosedAppsState(Mutex::new(RecoveryData::default())))
         .manage(PendingClosuresState(Mutex::new(Vec::new())))
         .setup(|app| {
-            load_closed_apps(app.handle());
             start_session_monitor(app.handle().clone());
             Ok(())
         })
