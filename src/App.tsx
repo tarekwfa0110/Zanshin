@@ -78,6 +78,9 @@ function App() {
     remainingSeconds,
     sessionError,
     isStarting,
+    closedApps,
+    reopenClosedApps,
+    dismissClosedApps,
     startSession,
     endSession,
   } = useActiveSession();
@@ -243,6 +246,27 @@ function App() {
               {sessionError}
             </p>
           )}
+        </div>
+      )}
+
+      {!activeSession && closedApps.length > 0 && (
+        <div className="page-alerts">
+          <div className="callout reopen-banner" role="status">
+            <div>
+              <b>Zanshin closed {closedApps.length} {closedApps.length === 1 ? "app" : "apps"} during your session</b>
+              <span>
+                {closedApps.map((app) => app.title || app.name).join(", ")}
+              </span>
+            </div>
+            <div className="reopen-actions">
+              <button type="button" className="btn" onClick={() => void reopenClosedApps()}>
+                Reopen
+              </button>
+              <button type="button" className="textlink" onClick={() => void dismissClosedApps()}>
+                Dismiss
+              </button>
+            </div>
+          </div>
         </div>
       )}
 

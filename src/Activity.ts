@@ -7,6 +7,12 @@ export type Activity = {
     allowed_websites: string[];
 };
 
+export type ClosedApp = {
+    name: string;
+    path: string | null;
+    title: string | null;
+};
+
 export type ActiveSession = {
     session_id: string;
     activity: Activity;

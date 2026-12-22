@@ -8,6 +8,7 @@ pub fn canonicalize_allowed_websites(entries: &[String]) -> Vec<String> {
 struct ActivityStorageLock(Mutex<()>);
 struct FocusSessionLock(Mutex<()>);
 struct EnforcementHealthState(Mutex<EnforcementHealth>);
+struct ClosedAppsState(Mutex<Vec<session::ClosedApp>>);
 
 #[derive(Clone, Default, serde::Serialize)]
 struct EnforcementHealth {
@@ -19,7 +20,8 @@ struct EnforcementHealth {
 use fs2::FileExt;
 use session::{
     enforce_allowed_apps, new_session_id, read_active_session, unix_now, write_active_session,
-    ActiveSession, EnforcementOutcome, PowerShellRunner, ReadActiveSessionError, RunnerError,
+    ActiveSession, ClosedApp, EnforcementOutcome, PowerShellRunner, ReadActiveSessionError,
+    RunnerError,
 };
 use std::{
     collections::HashMap,
@@ -466,9 +468,73 @@ impl PowerShellRunner for SessionEnforcementRunner<'_> {
     }
 }
 
+fn publish_closed_apps(app: &AppHandle, closed: &[ClosedApp]) {
+    if closed.is_empty() {
+        return;
+    }
+    if let Ok(mut state) = app.state::<ClosedAppsState>().0.lock() {
+        *state = closed.to_vec();
+    }
+}
+
+#[tauri::command]
+fn get_closed_apps(state: State<'_, ClosedAppsState>) -> Result<Vec<ClosedApp>, String> {
+    state
+        .0
+        .lock()
+        .map(|closed| closed.clone())
+        .map_err(|_| "Closed-app list is unavailable.".to_string())
+}
+
+#[tauri::command]
+fn dismiss_closed_apps(state: State<'_, ClosedAppsState>) -> Result<(), String> {
+    state
+        .0
+        .lock()
+        .map(|mut closed| closed.clear())
+        .map_err(|_| "Closed-app list is unavailable.".to_string())
+}
+
+#[tauri::command]
+fn reopen_closed_apps(state: State<'_, ClosedAppsState>) -> Result<usize, String> {
+    let closed: Vec<ClosedApp> = {
+        let mut guard = state
+            .0
+            .lock()
+            .map_err(|_| "Closed-app list is unavailable.".to_string())?;
+        std::mem::take(&mut *guard)
+    };
+    let mut launched = 0;
+    for app in &closed {
+        let Some(path) = app.path.as_deref() else {
+            continue;
+        };
+        let path_buf = PathBuf::from(path);
+        if !path_buf.is_absolute()
+            || !path_buf
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+            || !path_buf.is_file()
+        {
+            continue;
+        }
+        if std::process::Command::new(path_buf)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .is_ok()
+        {
+            launched += 1;
+        }
+    }
+    Ok(launched)
+}
+
 fn start_session_monitor(app: AppHandle) {
     std::thread::spawn(move || {
         let mut pending_processes: HashMap<(u32, i64), Instant> = HashMap::new();
+        let mut closed_this_session: Vec<ClosedApp> = Vec::new();
         let mut last_session_id: Option<String> = None;
         loop {
             std::thread::sleep(Duration::from_secs(2));
@@ -519,6 +585,8 @@ fn start_session_monitor(app: AppHandle) {
                 match read_active_session(&path) {
                     Ok(Some(active)) => {
                         if active.ends_at <= unix_now() {
+                            publish_closed_apps(&app, &closed_this_session);
+                            closed_this_session.clear();
                             pending_processes.clear();
                             last_session_id = None;
                             if let Err(error) = write_active_session(&path, None) {
@@ -538,12 +606,16 @@ fn start_session_monitor(app: AppHandle) {
                         active
                     }
                     Ok(None) => {
+                        publish_closed_apps(&app, &closed_this_session);
+                        closed_this_session.clear();
                         pending_processes.clear();
                         last_session_id = None;
                         set_enforcement_health(&app, EnforcementHealth::default());
                         continue;
                     }
                     Err(error) => {
+                        publish_closed_apps(&app, &closed_this_session);
+                        closed_this_session.clear();
                         pending_processes.clear();
                         set_enforcement_health(
                             &app,
@@ -559,6 +631,8 @@ fn start_session_monitor(app: AppHandle) {
             };
 
             if last_session_id.as_deref() != Some(active.session_id.as_str()) {
+                publish_closed_apps(&app, &closed_this_session);
+                closed_this_session.clear();
                 pending_processes.clear();
                 last_session_id = Some(active.session_id.clone());
                 set_enforcement_health(
@@ -597,6 +671,7 @@ fn start_session_monitor(app: AppHandle) {
                 !activity::canonicalize_allowed_websites(&active.activity.allowed_websites)
                     .is_empty(),
                 &mut pending_processes,
+                &mut closed_this_session,
                 &mut runner,
             );
             match outcome {
@@ -630,6 +705,7 @@ pub fn run() {
         .manage(EnforcementHealthState(Mutex::new(
             EnforcementHealth::default(),
         )))
+        .manage(ClosedAppsState(Mutex::new(Vec::new())))
         .setup(|app| {
             start_session_monitor(app.handle().clone());
             Ok(())
@@ -644,7 +720,10 @@ pub fn run() {
             start_session,
             end_session,
             enforcement_supported,
-            get_enforcement_health
+            get_enforcement_health,
+            get_closed_apps,
+            dismiss_closed_apps,
+            reopen_closed_apps
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

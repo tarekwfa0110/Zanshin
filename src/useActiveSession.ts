@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useRef, useState } from "react";
-import type { ActiveSession, Activity } from "./Activity";
+import type { ActiveSession, Activity, ClosedApp } from "./Activity";
 
 type EnforcementHealth = {
   session_id: string | null;
@@ -15,6 +15,7 @@ export function useActiveSession() {
   const [enforcementHealth, setEnforcementHealth] = useState<EnforcementHealth | null>(null);
   const [clock, setClock] = useState(() => Date.now());
   const [sessionError, setSessionError] = useState<string | null>(null);
+  const [closedApps, setClosedApps] = useState<ClosedApp[]>([]);
   const [isStarting, setIsStarting] = useState(false);
   const sessionRevisionRef = useRef(0);
 
@@ -160,6 +161,48 @@ export function useActiveSession() {
     }
   };
 
+  // When a session ends (ended early, expired, or replaced), the monitor
+  // publishes the apps enforcement closed; offer to reopen them.
+  const hadActiveSessionRef = useRef(false);
+  useEffect(() => {
+    if (activeSession) {
+      hadActiveSessionRef.current = true;
+      return;
+    }
+    if (!hadActiveSessionRef.current) return;
+    hadActiveSessionRef.current = false;
+    let cancelled = false;
+    invoke<ClosedApp[]>("get_closed_apps")
+      .then((apps) => {
+        if (!cancelled) setClosedApps(apps);
+      })
+      .catch(() => {
+        if (!cancelled) setClosedApps([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeSession]);
+
+  const reopenClosedApps = async () => {
+    try {
+      await invoke("reopen_closed_apps");
+    } catch {
+      // Entries that could not be relaunched are cleared by the command;
+      // the banner dismisses either way.
+    }
+    setClosedApps([]);
+  };
+
+  const dismissClosedApps = async () => {
+    setClosedApps([]);
+    try {
+      await invoke("dismiss_closed_apps");
+    } catch {
+      // Already cleared locally.
+    }
+  };
+
   const healthForActiveSession =
     activeSession && enforcementHealth?.session_id === activeSession.session_id
       ? enforcementHealth
@@ -178,6 +221,9 @@ export function useActiveSession() {
     remainingTime,
     sessionError,
     isStarting,
+    closedApps,
+    reopenClosedApps,
+    dismissClosedApps,
     startSession,
     endSession,
   };

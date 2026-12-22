@@ -86,7 +86,8 @@ export default function SessionView({
         {enforcementSupported ? (
           enforcementHealthy ? (
             <p className="s-note">
-              Apps outside this activity’s allowed list are closed until the session ends.
+              Apps outside this activity’s allowed list are closed until the session ends; you’ll
+              be offered to reopen them afterwards.
             </p>
           ) : enforcementError ? (
             <p role="alert" className="callout alert s-callout">

@@ -35,7 +35,7 @@ the extension's DNR rules, so opening the browser can no longer be
 immediately closed by enforcement. Show this in the prep dialog
 ("Your browser stays open; only allowed sites load").
 
-### 0.2 Reopen closed apps after the session
+### 0.2 Reopen closed apps after the session — ✅ implemented
 Before enforcement closes a disallowed app, record
 `{ exe path, window title, window placement }` in persisted session state.
 On session end/expiry, offer "Reopen the N apps Zanshin closed" with a

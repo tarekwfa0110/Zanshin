@@ -108,6 +108,9 @@ main { animation: rise .6s var(--ease) both; }
   max-width: 1020px; margin: 18px auto 0; padding: 0 28px;
   display: flex; flex-direction: column; gap: 8px;
 }
+.reopen-banner { display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
+.reopen-banner span { display: block; }
+.reopen-actions { display: flex; align-items: center; gap: 12px; }
 .loading { margin: 8px 0; text-align: center; font: 400 15px/1.8 var(--serif); color: var(--muted); }
 
 /* ---------- Today ---------- */

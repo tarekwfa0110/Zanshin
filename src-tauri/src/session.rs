@@ -33,6 +33,29 @@ pub fn new_session_id() -> String {
     )
 }
 
+/// An app enforcement closed during a session, remembered so the user can
+/// be offered to reopen it when the session ends. `path` may be unavailable
+/// for protected processes; such entries can be listed but not relaunched.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClosedApp {
+    pub name: String,
+    pub path: Option<String>,
+    pub title: Option<String>,
+}
+
+pub(crate) fn record_closed_app(closed: &mut Vec<ClosedApp>, app: ClosedApp) {
+    let key = |app: &ClosedApp| {
+        app.path
+            .clone()
+            .unwrap_or_else(|| app.name.clone())
+            .to_lowercase()
+    };
+    let app_key = key(&app);
+    if !closed.iter().any(|existing| key(existing) == app_key) {
+        closed.push(app);
+    }
+}
+
 #[derive(Debug)]
 pub enum ReadActiveSessionError {
     Invalid(String),
@@ -151,7 +174,9 @@ const LIST_SCRIPT: &str = r#"
       $items = Get-Process | Where-Object { $_.MainWindowHandle -ne 0 -and $_.Id -ne $PID } | ForEach-Object {
         try {
           $created = [long]$_.StartTime.ToFileTimeUtc()
-          [pscustomobject]@{ id = [int]$_.Id; created_at = $created; name = ($_.ProcessName + '.exe').ToLowerInvariant() }
+          try { $path = $_.Path } catch { $path = $null }
+          try { $title = $_.MainWindowTitle } catch { $title = $null }
+          [pscustomobject]@{ id = [int]$_.Id; created_at = $created; name = ($_.ProcessName + '.exe').ToLowerInvariant(); path = $path; title = $title }
         } catch { }
       } | Where-Object { $_ -and $_.name -notin $allowed -and $_.name -notin $protected }
       ConvertTo-Json -InputObject @($items) -Compress
@@ -290,6 +315,7 @@ pub fn enforce_allowed_apps(
     allowed_apps: &[String],
     exempt_browsers: bool,
     pending: &mut HashMap<(u32, i64), Instant>,
+    closed_apps: &mut Vec<ClosedApp>,
     runner: &mut dyn PowerShellRunner,
 ) -> Result<EnforcementOutcome, String> {
     use std::collections::{hash_map::Entry, HashSet};
@@ -298,8 +324,11 @@ pub fn enforce_allowed_apps(
     struct ProcessInfo {
         id: u32,
         created_at: i64,
-        #[serde(rename = "name")]
-        _name: String,
+        name: String,
+        #[serde(default)]
+        path: Option<String>,
+        #[serde(default)]
+        title: Option<String>,
     }
 
     let script = scan_script_with_exemptions(allowed_apps, exempt_browsers);
@@ -332,6 +361,17 @@ pub fn enforce_allowed_apps(
                 );
                 match runner.run(&close_script) {
                     Ok(output) if output.status.success() => {
+                        record_closed_app(
+                            closed_apps,
+                            ClosedApp {
+                                name: process.name.clone(),
+                                path: process.path.clone(),
+                                title: process
+                                    .title
+                                    .clone()
+                                    .filter(|title| !title.trim().is_empty()),
+                            },
+                        );
                         entry.insert(Instant::now());
                     }
                     Err(RunnerError::SessionInactive) => {
@@ -374,6 +414,7 @@ pub fn enforce_allowed_apps(
     _allowed_apps: &[String],
     _exempt_browsers: bool,
     _pending: &mut HashMap<(u32, i64), Instant>,
+    _closed_apps: &mut Vec<ClosedApp>,
     _runner: &mut dyn PowerShellRunner,
 ) -> Result<EnforcementOutcome, String> {
     Ok(EnforcementOutcome::Completed)
@@ -382,8 +423,9 @@ pub fn enforce_allowed_apps(
 #[cfg(test)]
 mod tests {
     use super::{
-        policy_fits_enforcement_transport_with_exemptions, read_active_session,
-        scan_script_with_exemptions, write_active_session, ActiveSession, ReadActiveSessionError,
+        policy_fits_enforcement_transport_with_exemptions, read_active_session, record_closed_app,
+        scan_script_with_exemptions, write_active_session, ActiveSession, ClosedApp,
+        ReadActiveSessionError,
     };
     use crate::activity::Activity;
     use std::{
@@ -468,6 +510,79 @@ mod tests {
         assert!(decoded_with.contains("chrome.exe"));
         assert!(decoded_with.contains("msedge.exe"));
         assert!(decoded_with.contains("firefox.exe"));
+    }
+
+    #[test]
+    fn records_each_closed_app_once() {
+        let mut closed = Vec::new();
+        record_closed_app(
+            &mut closed,
+            ClosedApp {
+                name: "zed.exe".into(),
+                path: Some(r"C:\Apps\Zed.exe".into()),
+                title: Some("Zed".into()),
+            },
+        );
+        record_closed_app(
+            &mut closed,
+            ClosedApp {
+                name: "zed.exe".into(),
+                path: Some(r"c:\apps\zed.exe".into()),
+                title: Some("Zed — other window".into()),
+            },
+        );
+        record_closed_app(
+            &mut closed,
+            ClosedApp {
+                name: "spotify.exe".into(),
+                path: None,
+                title: None,
+            },
+        );
+        assert_eq!(closed.len(), 2);
+        assert_eq!(closed[0].title.as_deref(), Some("Zed"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn enforcement_records_apps_it_closes() {
+        use super::{enforce_allowed_apps, PowerShellRunner, RunnerError};
+        use std::collections::HashMap;
+        use std::process::Output;
+        use std::time::Instant;
+
+        struct FakeRunner;
+        impl PowerShellRunner for FakeRunner {
+            fn run(&mut self, script: &str) -> Result<Output, RunnerError> {
+                let stdout = if script.contains("CloseMainWindow") {
+                    Vec::new()
+                } else {
+                    br#"[{"id":123,"created_at":456,"name":"zed.exe","path":"C:\\Apps\\Zed.exe","title":"Zed"}]"#
+                        .to_vec()
+                };
+                let base = std::process::Command::new("cmd")
+                    .args(["/C", "exit", "0"])
+                    .output()
+                    .unwrap();
+                Ok(Output {
+                    status: base.status,
+                    stdout,
+                    stderr: Vec::new(),
+                })
+            }
+        }
+
+        let mut pending: HashMap<(u32, i64), Instant> = HashMap::new();
+        let mut closed = Vec::new();
+        enforce_allowed_apps(&[], false, &mut pending, &mut closed, &mut FakeRunner).unwrap();
+        assert_eq!(
+            closed,
+            vec![ClosedApp {
+                name: "zed.exe".into(),
+                path: Some(r"C:\Apps\Zed.exe".into()),
+                title: Some("Zed".into()),
+            }]
+        );
     }
 
     fn base64_decode_for_test(script: &str) -> String {

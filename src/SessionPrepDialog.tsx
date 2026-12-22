@@ -76,7 +76,7 @@ export default function SessionPrepDialog({
         </div>
         <p className="note">
           {enforcementSupported
-            ? "Apps outside this list will be closed while the session runs. Save your work before starting."
+            ? "Apps outside this list will be closed while the session runs and offered for reopening afterwards. Save your work before starting."
             : "This session will only run a timer; app blocking isn't available on this platform."}
         </p>
       </div>
