@@ -11,6 +11,13 @@ struct EnforcementHealthState(Mutex<EnforcementHealth>);
 struct ClosedAppsState(Mutex<Vec<session::ClosedApp>>);
 
 #[derive(Clone, Default, serde::Serialize)]
+struct PendingClosure {
+    name: String,
+    seconds_left: u64,
+}
+struct PendingClosuresState(Mutex<Vec<PendingClosure>>);
+
+#[derive(Clone, Default, serde::Serialize)]
 struct EnforcementHealth {
     session_id: Option<String>,
     healthy: bool,
@@ -20,13 +27,10 @@ struct EnforcementHealth {
 use fs2::FileExt;
 use session::{
     enforce_allowed_apps, new_session_id, read_active_session, unix_now, write_active_session,
-    ActiveSession, ClosedApp, EnforcementOutcome, PowerShellRunner, ReadActiveSessionError,
-    RunnerError,
+    ActiveSession, ClosedApp, EnforcementOutcome, PendingClose, PowerShellRunner,
+    ReadActiveSessionError, RunnerError,
 };
-use std::{
-    collections::HashMap,
-    time::{Duration, Instant},
-};
+use std::{collections::HashMap, time::Duration};
 use std::{
     fs::{self, File, OpenOptions},
     io::Write,
@@ -477,6 +481,33 @@ fn publish_closed_apps(app: &AppHandle, closed: &[ClosedApp]) {
     }
 }
 
+fn publish_pending_closures(app: &AppHandle, pending: &HashMap<(u32, i64), PendingClose>) {
+    let mut closures: Vec<PendingClosure> = pending
+        .values()
+        .map(|close| PendingClosure {
+            name: close.name.clone(),
+            seconds_left: session::CLOSE_GRACE_SECS
+                .saturating_sub(close.requested_at.elapsed().as_secs()),
+        })
+        .collect();
+    closures.retain(|close| close.seconds_left <= session::CLOSE_WARNING_SECS);
+    closures.sort_by_key(|close| close.seconds_left);
+    if let Ok(mut state) = app.state::<PendingClosuresState>().0.lock() {
+        *state = closures;
+    }
+}
+
+#[tauri::command]
+fn get_pending_closures(
+    state: State<'_, PendingClosuresState>,
+) -> Result<Vec<PendingClosure>, String> {
+    state
+        .0
+        .lock()
+        .map(|pending| pending.clone())
+        .map_err(|_| "Pending-closure list is unavailable.".to_string())
+}
+
 #[tauri::command]
 fn get_closed_apps(state: State<'_, ClosedAppsState>) -> Result<Vec<ClosedApp>, String> {
     state
@@ -533,7 +564,7 @@ fn reopen_closed_apps(state: State<'_, ClosedAppsState>) -> Result<usize, String
 
 fn start_session_monitor(app: AppHandle) {
     std::thread::spawn(move || {
-        let mut pending_processes: HashMap<(u32, i64), Instant> = HashMap::new();
+        let mut pending_processes: HashMap<(u32, i64), PendingClose> = HashMap::new();
         let mut closed_this_session: Vec<ClosedApp> = Vec::new();
         let mut last_session_id: Option<String> = None;
         loop {
@@ -585,6 +616,7 @@ fn start_session_monitor(app: AppHandle) {
                 match read_active_session(&path) {
                     Ok(Some(active)) => {
                         if active.ends_at <= unix_now() {
+                            publish_pending_closures(&app, &HashMap::new());
                             publish_closed_apps(&app, &closed_this_session);
                             closed_this_session.clear();
                             pending_processes.clear();
@@ -606,6 +638,7 @@ fn start_session_monitor(app: AppHandle) {
                         active
                     }
                     Ok(None) => {
+                        publish_pending_closures(&app, &HashMap::new());
                         publish_closed_apps(&app, &closed_this_session);
                         closed_this_session.clear();
                         pending_processes.clear();
@@ -614,6 +647,7 @@ fn start_session_monitor(app: AppHandle) {
                         continue;
                     }
                     Err(error) => {
+                        publish_pending_closures(&app, &HashMap::new());
                         publish_closed_apps(&app, &closed_this_session);
                         closed_this_session.clear();
                         pending_processes.clear();
@@ -631,6 +665,7 @@ fn start_session_monitor(app: AppHandle) {
             };
 
             if last_session_id.as_deref() != Some(active.session_id.as_str()) {
+                publish_pending_closures(&app, &HashMap::new());
                 publish_closed_apps(&app, &closed_this_session);
                 closed_this_session.clear();
                 pending_processes.clear();
@@ -674,6 +709,7 @@ fn start_session_monitor(app: AppHandle) {
                 &mut closed_this_session,
                 &mut runner,
             );
+            publish_pending_closures(&app, &pending_processes);
             match outcome {
                 Ok(EnforcementOutcome::Completed) => set_enforcement_health(
                     &app,
@@ -706,6 +742,7 @@ pub fn run() {
             EnforcementHealth::default(),
         )))
         .manage(ClosedAppsState(Mutex::new(Vec::new())))
+        .manage(PendingClosuresState(Mutex::new(Vec::new())))
         .setup(|app| {
             start_session_monitor(app.handle().clone());
             Ok(())
@@ -721,6 +758,7 @@ pub fn run() {
             end_session,
             enforcement_supported,
             get_enforcement_health,
+            get_pending_closures,
             get_closed_apps,
             dismiss_closed_apps,
             reopen_closed_apps

@@ -43,10 +43,11 @@ checkbox list, relaunched via `ShellExecuteW` (see 1.2). Caveat to
 communicate in UI/docs: this restarts the app fresh; document recovery is
 the app's own responsibility.
 
-### 0.3 Warn before closing
-Toast + tray notification 30s before the grace-period kill
-("X will close in 30 seconds — save your work"), with "Allow this app"
-and "Close now" actions. Today closing is silent.
+### 0.3 Warn before closing — ✅ implemented (grace shortened to 10s)
+Grace period shortened from 30s to 10s (`CLOSE_GRACE_SECS`). The session
+view warns in the last 5 seconds ("X will close in Ns — save your work
+now") from the monitor's pending-closure list. Tray notification and
+"Allow this app"/"Close now" actions come with Phase 4.
 
 ### 0.4 Open allowed site from Zanshin
 Add "Open in browser" on allowed websites in the prep/session views

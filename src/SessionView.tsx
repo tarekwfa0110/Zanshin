@@ -1,6 +1,7 @@
 import type { Activity } from "./Activity";
 import SessionControls from "./SessionControls";
 import { formatClock } from "./tatami";
+import type { PendingClosure } from "./useActiveSession";
 
 const R = 132;
 const C = 2 * Math.PI * R;
@@ -12,6 +13,7 @@ type SessionViewProps = {
   enforcementSupported: boolean;
   enforcementHealthy: boolean;
   enforcementError: string | null;
+  pendingClosures: PendingClosure[];
   sessionError: string | null;
   isConfirmingEnd: boolean;
   onRequestEnd: () => void;
@@ -26,6 +28,7 @@ export default function SessionView({
   enforcementSupported,
   enforcementHealthy,
   enforcementError,
+  pendingClosures,
   sessionError,
   isConfirmingEnd,
   onRequestEnd,
@@ -107,6 +110,13 @@ export default function SessionView({
             No apps allowed — every visible app will be closed.
           </p>
         )}
+        {pendingClosures
+          .filter((close) => close.seconds_left <= 5)
+          .map((close) => (
+            <p key={close.name} role="alert" className="callout warning s-callout">
+              {close.name} will close in {close.seconds_left}s — save your work now.
+            </p>
+          ))}
         {sessionError && (
           <p role="alert" className="callout alert s-callout">
             {sessionError}

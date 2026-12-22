@@ -43,6 +43,17 @@ pub struct ClosedApp {
     pub title: Option<String>,
 }
 
+/// Grace period between the graceful close request and the force kill,
+/// and how many seconds before the kill the UI starts warning.
+pub(crate) const CLOSE_GRACE_SECS: u64 = 10;
+pub(crate) const CLOSE_WARNING_SECS: u64 = 5;
+
+#[derive(Debug, Clone)]
+pub struct PendingClose {
+    pub requested_at: Instant,
+    pub name: String,
+}
+
 pub(crate) fn record_closed_app(closed: &mut Vec<ClosedApp>, app: ClosedApp) {
     let key = |app: &ClosedApp| {
         app.path
@@ -314,7 +325,7 @@ pub(crate) fn wait_with_output_timeout(
 pub fn enforce_allowed_apps(
     allowed_apps: &[String],
     exempt_browsers: bool,
-    pending: &mut HashMap<(u32, i64), Instant>,
+    pending: &mut HashMap<(u32, i64), PendingClose>,
     closed_apps: &mut Vec<ClosedApp>,
     runner: &mut dyn PowerShellRunner,
 ) -> Result<EnforcementOutcome, String> {
@@ -372,7 +383,10 @@ pub fn enforce_allowed_apps(
                                     .filter(|title| !title.trim().is_empty()),
                             },
                         );
-                        entry.insert(Instant::now());
+                        entry.insert(PendingClose {
+                            requested_at: Instant::now(),
+                            name: process.name.clone(),
+                        });
                     }
                     Err(RunnerError::SessionInactive) => {
                         return Ok(EnforcementOutcome::SessionInactive);
@@ -382,9 +396,9 @@ pub fn enforce_allowed_apps(
                 }
             }
             Entry::Occupied(entry) => {
-                if entry.get().elapsed() >= Duration::from_secs(30) {
+                if entry.get().requested_at.elapsed() >= Duration::from_secs(CLOSE_GRACE_SECS) {
                     // The same process instance is still a visible, disallowed
-                    // desktop app after its 30-second grace period. PID and
+                    // desktop app after its grace period. PID and
                     // creation time are numeric and never interpolated from
                     // user input.
                     let kill_script = format!(
@@ -413,7 +427,7 @@ pub fn enforce_allowed_apps(
 pub fn enforce_allowed_apps(
     _allowed_apps: &[String],
     _exempt_browsers: bool,
-    _pending: &mut HashMap<(u32, i64), Instant>,
+    _pending: &mut HashMap<(u32, i64), PendingClose>,
     _closed_apps: &mut Vec<ClosedApp>,
     _runner: &mut dyn PowerShellRunner,
 ) -> Result<EnforcementOutcome, String> {
@@ -546,10 +560,9 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn enforcement_records_apps_it_closes() {
-        use super::{enforce_allowed_apps, PowerShellRunner, RunnerError};
+        use super::{enforce_allowed_apps, PendingClose, PowerShellRunner, RunnerError};
         use std::collections::HashMap;
         use std::process::Output;
-        use std::time::Instant;
 
         struct FakeRunner;
         impl PowerShellRunner for FakeRunner {
@@ -572,7 +585,7 @@ mod tests {
             }
         }
 
-        let mut pending: HashMap<(u32, i64), Instant> = HashMap::new();
+        let mut pending: HashMap<(u32, i64), PendingClose> = HashMap::new();
         let mut closed = Vec::new();
         enforce_allowed_apps(&[], false, &mut pending, &mut closed, &mut FakeRunner).unwrap();
         assert_eq!(

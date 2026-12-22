@@ -8,6 +8,11 @@ type EnforcementHealth = {
   error: string | null;
 };
 
+export type PendingClosure = {
+  name: string;
+  seconds_left: number;
+};
+
 export function useActiveSession() {
   const [activeSession, setActiveSession] = useState<ActiveSession | null>(null);
   const [isConfirmingEnd, setIsConfirmingEnd] = useState(false);
@@ -16,6 +21,7 @@ export function useActiveSession() {
   const [clock, setClock] = useState(() => Date.now());
   const [sessionError, setSessionError] = useState<string | null>(null);
   const [closedApps, setClosedApps] = useState<ClosedApp[]>([]);
+  const [pendingClosures, setPendingClosures] = useState<PendingClosure[]>([]);
   const [isStarting, setIsStarting] = useState(false);
   const sessionRevisionRef = useRef(0);
 
@@ -47,6 +53,13 @@ export function useActiveSession() {
         })
         .catch(() => {
           if (!cancelled) setEnforcementHealth(null);
+        });
+      invoke<PendingClosure[]>("get_pending_closures")
+        .then((pending) => {
+          if (!cancelled) setPendingClosures(pending);
+        })
+        .catch(() => {
+          if (!cancelled) setPendingClosures([]);
         });
     };
     loadHealth();
@@ -222,6 +235,7 @@ export function useActiveSession() {
     sessionError,
     isStarting,
     closedApps,
+    pendingClosures,
     reopenClosedApps,
     dismissClosedApps,
     startSession,

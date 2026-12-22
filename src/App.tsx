@@ -79,6 +79,7 @@ function App() {
     sessionError,
     isStarting,
     closedApps,
+    pendingClosures,
     reopenClosedApps,
     dismissClosedApps,
     startSession,
@@ -279,6 +280,7 @@ function App() {
             enforcementSupported={enforcementSupported}
             enforcementHealthy={enforcementHealthy}
             enforcementError={enforcementError}
+            pendingClosures={pendingClosures}
             sessionError={sessionError}
             isConfirmingEnd={isConfirmingEnd}
             onRequestEnd={() => setIsConfirmingEnd(true)}
