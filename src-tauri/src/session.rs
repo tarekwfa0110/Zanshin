@@ -253,15 +253,29 @@ const LIST_SCRIPT: &str = r#"
       [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
       $allowed = @((ConvertFrom-Json -InputObject $AllowedJson) | ForEach-Object { ([string]$_).ToLowerInvariant() })
       $exempt = @((ConvertFrom-Json -InputObject $ExemptJson) | ForEach-Object { ([string]$_).ToLowerInvariant() })
-      $protected = @('explorer.exe','prodblock.exe','zanshin.exe','taskmgr.exe','powershell.exe','pwsh.exe','conhost.exe','windowsterminal.exe','sihost.exe','startmenuexperiencehost.exe','shellexperiencehost.exe','searchhost.exe','textinputhost.exe','lockapp.exe','dwm.exe','winlogon.exe','csrss.exe','services.exe','lsass.exe','smss.exe','system','registry') + $exempt
+      $protected = @('explorer.exe','prodblock.exe','zanshin.exe','taskmgr.exe','powershell.exe','pwsh.exe','conhost.exe','windowsterminal.exe','sihost.exe','startmenuexperiencehost.exe','shellexperiencehost.exe','searchhost.exe','textinputhost.exe','lockapp.exe','dwm.exe','winlogon.exe','csrss.exe','services.exe','lsass.exe','smss.exe','system','registry')
       $items = Get-Process | Where-Object { $_.MainWindowHandle -ne 0 -and $_.Id -ne $PID } | ForEach-Object {
         try {
           $created = [long]$_.StartTime.ToFileTimeUtc()
           try { $path = $_.Path } catch { $path = $null }
           try { $title = $_.MainWindowTitle } catch { $title = $null }
-          [pscustomobject]@{ id = [int]$_.Id; created_at = $created; name = ($_.ProcessName + '.exe').ToLowerInvariant(); path = $path; title = $title }
+          $name = ($_.ProcessName + '.exe').ToLowerInvariant()
+          $trustedBrowser = $false
+          if ($name -in $exempt -and $path) {
+            try {
+              $signature = Get-AuthenticodeSignature -LiteralPath $path
+              $publisher = $signature.SignerCertificate.Subject
+              if ($signature.Status -eq 'Valid') {
+                $trustedBrowser = (
+                  ($name -eq 'chrome.exe' -and $publisher -like '*CN=Google LLC*') -or
+                  ($name -eq 'msedge.exe' -and $publisher -like '*CN=Microsoft Corporation*')
+                )
+              }
+            } catch { }
+          }
+          [pscustomobject]@{ id = [int]$_.Id; created_at = $created; name = $name; path = $path; title = $title; trusted_browser = $trustedBrowser }
         } catch { }
-      } | Where-Object { $_ -and $_.name -notin $allowed -and $_.name -notin $protected }
+      } | Where-Object { $_ -and $_.name -notin $allowed -and $_.name -notin $protected -and -not $_.trusted_browser }
       ConvertTo-Json -InputObject @($items) -Compress
     "#;
 
@@ -629,6 +643,10 @@ mod tests {
         assert!(decoded_with.contains("msedge.exe"));
         assert!(!decoded_with.contains("firefox.exe"));
         assert!(!decoded_with.contains("brave.exe"));
+        assert!(decoded_with.contains("Get-AuthenticodeSignature"));
+        assert!(decoded_with.contains("CN=Google LLC"));
+        assert!(decoded_with.contains("CN=Microsoft Corporation"));
+        assert!(decoded_with.contains("-and -not $_.trusted_browser"));
     }
 
     #[test]
