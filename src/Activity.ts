@@ -19,6 +19,7 @@ export type ClosedAppsBatch = {
 };
 
 export type ReopenOutcome = {
+    batch_id: number;
     launched: number;
     failed: ClosedApp[];
 };

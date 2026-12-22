@@ -59,6 +59,80 @@ pub struct PendingClose {
     pub kill_sent: bool,
 }
 
+/// One read-only script that checks every given process identity and
+/// emits the ones confirmed gone (no such process, or the pid now belongs
+/// to a different instance) as JSON. `with_guard` prepends the session
+/// guard for in-session use; teardown after the session ended uses
+/// identity checks only.
+#[cfg(windows)]
+fn exit_check_script(identities: &[(u32, i64)], with_guard: bool) -> String {
+    #[derive(Serialize)]
+    struct Check {
+        id: u32,
+        created_at: i64,
+    }
+    let checks: Vec<Check> = identities
+        .iter()
+        .map(|(id, created_at)| Check {
+            id: *id,
+            created_at: *created_at,
+        })
+        .collect();
+    let checks_json = serde_json::to_string(&checks).unwrap_or_else(|_| "[]".to_string());
+    let guard = if with_guard { SESSION_GUARD } else { "" };
+    format!(
+        "{guard}\n$ChecksJson = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{}')); $checks = @((ConvertFrom-Json -InputObject $ChecksJson)); $gone = @(); foreach ($c in $checks) {{ try {{ $p = Get-Process -Id $c.id -ErrorAction Stop; if ($p.StartTime.ToFileTimeUtc() -ne $c.created_at) {{ $gone += $c }} }} catch {{ $gone += $c }} }}; ConvertTo-Json -InputObject @($gone) -Compress",
+        base64_encode(checks_json.as_bytes())
+    )
+}
+
+/// Confirm exits for the given pending identities in one runner pass:
+/// gone instances are removed from `pending` and recorded in `closed`;
+/// instances still alive stay pending and are not recorded. Returns how
+/// many exits were confirmed.
+#[cfg(windows)]
+pub fn confirm_pending_exits(
+    pending: &mut PendingProcesses,
+    closed_apps: &mut Vec<ClosedApp>,
+    identities: &[(u32, i64)],
+    with_guard: bool,
+    runner: &mut dyn PowerShellRunner,
+) -> Result<usize, RunnerError> {
+    if identities.is_empty() {
+        return Ok(0);
+    }
+    #[derive(Deserialize)]
+    struct Gone {
+        id: u32,
+        created_at: i64,
+    }
+    let script = exit_check_script(identities, with_guard);
+    let output = runner.run(&script)?;
+    if !output.status.success() {
+        return Err(RunnerError::Failed(
+            "PowerShell could not confirm process exits.".to_string(),
+        ));
+    }
+    let gone: Vec<Gone> = serde_json::from_slice(&output.stdout).map_err(|_| {
+        RunnerError::Failed("PowerShell returned an invalid exit check.".to_string())
+    })?;
+    let mut confirmed = 0;
+    for entry in gone {
+        if let Some(close) = pending.remove(&(entry.id, entry.created_at)) {
+            record_closed_app(
+                closed_apps,
+                ClosedApp {
+                    name: close.name,
+                    path: close.path,
+                    title: close.title,
+                },
+            );
+            confirmed += 1;
+        }
+    }
+    Ok(confirmed)
+}
+
 pub(crate) fn record_closed_app(closed: &mut Vec<ClosedApp>, app: ClosedApp) {
     let key = |app: &ClosedApp| {
         app.path
@@ -359,42 +433,20 @@ pub fn enforce_allowed_apps(
         .collect();
 
     // Processes that vanished from the visible scan may have exited, or
-    // may merely have lost their main window. Only record recovery details
-    // once the identified process instance is confirmed gone; keep waiting
-    // (and re-checking) while the same instance is still alive.
+    // may merely have lost their main window. Confirm exits for all of
+    // them in one script pass; only confirmed instances are recorded.
     let stale: Vec<(u32, i64)> = pending
         .keys()
         .filter(|identity| !current.contains(*identity))
         .copied()
         .collect();
-    for (pid, created) in stale {
-        let identity = (pid, created);
-        let check_script = format!(
-            "{guard}\ntry {{ $p = Get-Process -Id {pid} -ErrorAction Stop; if ($p.StartTime.ToFileTimeUtc() -ne {created}) {{ exit 0 }}; exit 1 }} catch {{ exit 0 }}",
-            guard = SESSION_GUARD,
-            pid = pid,
-            created = created
-        );
-        match runner.run(&check_script) {
-            Ok(output) if output.status.success() => {
-                if let Some(close) = pending.remove(&identity) {
-                    record_closed_app(
-                        closed_apps,
-                        ClosedApp {
-                            name: close.name,
-                            path: close.path,
-                            title: close.title,
-                        },
-                    );
-                    on_pending_change(pending);
-                }
-            }
-            Ok(_) => {}
-            Err(RunnerError::SessionInactive) => {
-                return Ok(EnforcementOutcome::SessionInactive);
-            }
-            Err(RunnerError::Failed(message)) => return Err(message),
+    match confirm_pending_exits(pending, closed_apps, &stale, true, runner) {
+        Ok(0) => {}
+        Ok(_) => on_pending_change(pending),
+        Err(RunnerError::SessionInactive) => {
+            return Ok(EnforcementOutcome::SessionInactive);
         }
+        Err(RunnerError::Failed(message)) => return Err(message),
     }
 
     for process in processes {
@@ -441,17 +493,23 @@ pub fn enforce_allowed_apps(
                     // desktop app after its grace period. PID and creation time
                     // are numeric and never interpolated from user input. The
                     // entry stays pending until the exit check confirms closure.
+                    // Exit codes: 0 = terminated, 2 = skipped (instance
+                    // replaced or no main window right now), anything
+                    // else = failed. Only a completed kill marks
+                    // kill_sent; skipped/failed attempts stay eligible
+                    // for later enforcement passes.
                     let kill_script = format!(
-                        "{guard}\ntry {{ $p = Get-Process -Id {pid} -ErrorAction Stop; if ($p.StartTime.ToFileTimeUtc() -ne {created}) {{ exit 0 }}; if ($p.MainWindowHandle -eq 0) {{ exit 0 }}; Stop-Process -Id {pid} -Force -ErrorAction Stop; exit 0 }} catch {{ exit 0 }}",
+                        "{guard}\ntry {{ $p = Get-Process -Id {pid} -ErrorAction Stop; if ($p.StartTime.ToFileTimeUtc() -ne {created}) {{ exit 2 }}; if ($p.MainWindowHandle -eq 0) {{ exit 2 }}; Stop-Process -Id {pid} -Force -ErrorAction Stop; exit 0 }} catch {{ exit 1 }}",
                         guard = SESSION_GUARD,
                         pid = process.id,
                         created = process.created_at
                     );
                     match runner.run(&kill_script) {
-                        Ok(_) => {
+                        Ok(output) if output.status.code() == Some(0) => {
                             entry.get_mut().kill_sent = true;
                             changed = true;
                         }
+                        Ok(_) => {}
                         Err(RunnerError::SessionInactive) => {
                             return Ok(EnforcementOutcome::SessionInactive);
                         }
@@ -618,6 +676,8 @@ mod tests {
             fn run(&mut self, script: &str) -> Result<Output, RunnerError> {
                 let stdout = if script.contains("CloseMainWindow") {
                     Vec::new()
+                } else if script.contains("ChecksJson") {
+                    br#"[{"id":123,"created_at":456}]"#.to_vec()
                 } else if script.contains("Get-Process |") {
                     self.scans += 1;
                     if self.scans == 1 {

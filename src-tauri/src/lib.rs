@@ -23,6 +23,7 @@ struct ClosedAppsSnapshot {
 
 #[derive(Clone, serde::Serialize)]
 struct ReopenOutcome {
+    batch_id: u64,
     launched: usize,
     failed: Vec<ClosedApp>,
 }
@@ -489,56 +490,106 @@ impl PowerShellRunner for SessionEnforcementRunner<'_> {
     }
 }
 
+/// Runs read-only identity checks with no session guard, for reconciling
+/// pending closures after the session has already ended.
+struct ReadOnlyIdentityRunner<'a> {
+    app: &'a AppHandle,
+}
+
+impl PowerShellRunner for ReadOnlyIdentityRunner<'_> {
+    fn run(&mut self, script: &str) -> Result<std::process::Output, RunnerError> {
+        #[cfg(windows)]
+        {
+            use std::{
+                os::windows::process::CommandExt,
+                process::{Command, Stdio},
+            };
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let mut command = Command::new("powershell.exe");
+            command
+                .args(["-NoProfile", "-NonInteractive", "-Command", script])
+                .creation_flags(CREATE_NO_WINDOW)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null());
+            let child = command.spawn().map_err(|error| {
+                RunnerError::Failed(format!("PowerShell is unavailable: {error}"))
+            })?;
+            let _ = self.app;
+            session::wait_with_output_timeout(child, session::ENFORCEMENT_TIMEOUT)
+                .ok_or_else(|| RunnerError::Failed("PowerShell check timed out.".to_string()))
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (script, self.app);
+            Err(RunnerError::SessionInactive)
+        }
+    }
+}
+
+fn reconcile_pending_exits(
+    app: &AppHandle,
+    pending: &mut session::PendingProcesses,
+    closed: &mut Vec<ClosedApp>,
+) {
+    #[cfg(windows)]
+    {
+        let identities: Vec<(u32, i64)> = pending.keys().copied().collect();
+        let mut runner = ReadOnlyIdentityRunner { app };
+        let _ = session::confirm_pending_exits(pending, closed, &identities, false, &mut runner);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (app, pending, closed);
+    }
+}
+
 fn closed_apps_file(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(app_data_dir(app)?.join("closed_apps.json"))
 }
 
-fn persist_closed_apps(app: &AppHandle, data: &RecoveryData) {
-    let Ok(path) = closed_apps_file(app) else {
-        return;
-    };
+fn persist_closed_apps(app: &AppHandle, data: &RecoveryData) -> Result<(), String> {
+    let path = closed_apps_file(app)?;
     if data.apps.is_empty() {
-        let _ = fs::remove_file(&path);
-        return;
+        return match fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(format!("Failed to clear closed-app list: {error}")),
+        };
     }
     let snapshot = ClosedAppsSnapshot {
         batch_id: data.batch_id,
         apps: data.apps.clone(),
     };
-    if let Ok(bytes) = serde_json::to_vec(&snapshot) {
-        let _ = write_atomically(&path, &bytes);
-    }
+    let bytes = serde_json::to_vec(&snapshot)
+        .map_err(|error| format!("Failed to serialize closed-app list: {error}"))?;
+    write_atomically(&path, &bytes)
 }
 
 /// Merge newly confirmed closures into the retained recovery list and
 /// persist it. Merging (rather than replacing) means a partial publish
 /// can never discard history from an earlier pass, and the list survives
 /// an app restart until the UI explicitly reopens or dismisses it.
-fn publish_closed_apps(app: &AppHandle, closed: &[ClosedApp]) {
+fn publish_closed_apps(app: &AppHandle, closed: &[ClosedApp]) -> Result<(), String> {
     if closed.is_empty() {
-        return;
+        return Ok(());
     }
     let managed = app.state::<ClosedAppsState>();
-    let changed = {
-        let Ok(mut state) = managed.0.lock() else {
-            return;
-        };
-        let before = state.apps.len();
-        for entry in closed {
-            session::record_closed_app(&mut state.apps, entry.clone());
-        }
-        if state.apps.len() == before {
-            false
-        } else {
-            state.batch_id += 1;
-            true
-        }
-    };
-    if changed {
-        if let Ok(state) = managed.0.lock() {
-            persist_closed_apps(app, &state);
-        }
+    let mut state = managed
+        .0
+        .lock()
+        .map_err(|_| "Closed-app list is unavailable.".to_string())?;
+    let before = state.apps.len();
+    for entry in closed {
+        session::record_closed_app(&mut state.apps, entry.clone());
     }
+    if state.apps.len() == before {
+        return Ok(());
+    }
+    state.batch_id += 1;
+    // In-memory state is already updated; if persisting fails the caller
+    // surfaces the error and the next publish retries the same list.
+    persist_closed_apps(app, &state)
 }
 
 fn load_closed_apps(app: &AppHandle) {
@@ -610,17 +661,20 @@ fn dismiss_closed_apps(
     state: State<'_, ClosedAppsState>,
     batch_id: u64,
 ) -> Result<(), String> {
-    {
-        let mut guard = state
-            .0
-            .lock()
-            .map_err(|_| "Closed-app list is unavailable.".to_string())?;
-        if guard.batch_id != batch_id {
-            return Err("The closed-app list changed; review the updated list.".to_string());
-        }
-        guard.apps.clear();
+    let mut guard = state
+        .0
+        .lock()
+        .map_err(|_| "Closed-app list is unavailable.".to_string())?;
+    if guard.batch_id != batch_id {
+        return Err("The closed-app list changed; review the updated list.".to_string());
+    }
+    let dismissed = std::mem::take(&mut guard.apps);
+    guard.batch_id += 1;
+    if let Err(error) = persist_closed_apps(&app, &guard) {
+        // Roll back so the dismissal can be retried against the same list.
+        guard.apps = dismissed;
         guard.batch_id += 1;
-        persist_closed_apps(&app, &guard);
+        return Err(error);
     }
     Ok(())
 }
@@ -631,6 +685,23 @@ fn reopen_closed_apps(
     state: State<'_, ClosedAppsState>,
     batch_id: u64,
 ) -> Result<ReopenOutcome, String> {
+    // Never launch apps into a live session that disallows them.
+    {
+        let session_lock = app.state::<FocusSessionLock>();
+        let _guard = session_lock
+            .0
+            .lock()
+            .map_err(|_| "Session state is unavailable.".to_string())?;
+        let _store_lock = acquire_store_lock(&app)?;
+        let path = active_session_file(&app)?;
+        if let Ok(Some(active)) = read_active_session(&path) {
+            if active.ends_at > unix_now() {
+                return Err(
+                    "A focus session is active; end it before reopening closed apps.".to_string(),
+                );
+            }
+        }
+    }
     let closed: Vec<ClosedApp> = {
         let mut guard = state
             .0
@@ -665,17 +736,27 @@ fn reopen_closed_apps(
             failed.push(entry.clone());
         }
     }
-    // Retain entries that could not be relaunched so the user can see
-    // what still needs attention and retry or dismiss them explicitly.
-    {
+    // Merge failures back into whatever list is current now (the monitor
+    // may have published new entries while launches were running), and
+    // report the resulting batch id so the UI acts on this exact list.
+    // Successfully launched apps are gone from the list, so a retry after
+    // a persistence failure never relaunches them again.
+    let result_batch_id = {
         let mut guard = state
             .0
             .lock()
             .map_err(|_| "Closed-app list is unavailable.".to_string())?;
-        guard.apps = failed.clone();
-        persist_closed_apps(&app, &guard);
-    }
-    Ok(ReopenOutcome { launched, failed })
+        for entry in &failed {
+            session::record_closed_app(&mut guard.apps, entry.clone());
+        }
+        persist_closed_apps(&app, &guard)?;
+        guard.batch_id
+    };
+    Ok(ReopenOutcome {
+        batch_id: result_batch_id,
+        launched,
+        failed,
+    })
 }
 
 fn start_session_monitor(app: AppHandle) {
@@ -732,8 +813,14 @@ fn start_session_monitor(app: AppHandle) {
                 match read_active_session(&path) {
                     Ok(Some(active)) => {
                         if active.ends_at <= unix_now() {
+                            let expired_session_id = active.session_id.clone();
+                            reconcile_pending_exits(
+                                &app,
+                                &mut pending_processes,
+                                &mut closed_this_session,
+                            );
                             publish_pending_closures(&app, &HashMap::new());
-                            publish_closed_apps(&app, &closed_this_session);
+                            let publish_result = publish_closed_apps(&app, &closed_this_session);
                             closed_this_session.clear();
                             pending_processes.clear();
                             last_session_id = None;
@@ -749,30 +836,66 @@ fn start_session_monitor(app: AppHandle) {
                             } else {
                                 set_enforcement_health(&app, EnforcementHealth::default());
                             }
+                            if let Err(error) = publish_result {
+                                set_enforcement_health(
+                                    &app,
+                                    EnforcementHealth {
+                                        session_id: Some(expired_session_id),
+                                        healthy: false,
+                                        error: Some(error),
+                                    },
+                                );
+                            }
                             continue;
                         }
                         active
                     }
                     Ok(None) => {
+                        reconcile_pending_exits(
+                            &app,
+                            &mut pending_processes,
+                            &mut closed_this_session,
+                        );
                         publish_pending_closures(&app, &HashMap::new());
-                        publish_closed_apps(&app, &closed_this_session);
+                        let publish_result = publish_closed_apps(&app, &closed_this_session);
                         closed_this_session.clear();
                         pending_processes.clear();
                         last_session_id = None;
                         set_enforcement_health(&app, EnforcementHealth::default());
+                        if let Err(error) = publish_result {
+                            set_enforcement_health(
+                                &app,
+                                EnforcementHealth {
+                                    session_id: None,
+                                    healthy: false,
+                                    error: Some(error),
+                                },
+                            );
+                        }
                         continue;
                     }
                     Err(error) => {
+                        reconcile_pending_exits(
+                            &app,
+                            &mut pending_processes,
+                            &mut closed_this_session,
+                        );
                         publish_pending_closures(&app, &HashMap::new());
-                        publish_closed_apps(&app, &closed_this_session);
+                        let publish_result = publish_closed_apps(&app, &closed_this_session);
                         closed_this_session.clear();
                         pending_processes.clear();
+                        let message = match publish_result {
+                            Ok(()) => error.to_string(),
+                            Err(publish_error) => {
+                                format!("{error}; failed to save closed-app list: {publish_error}")
+                            }
+                        };
                         set_enforcement_health(
                             &app,
                             EnforcementHealth {
                                 session_id: last_session_id.clone(),
                                 healthy: false,
-                                error: Some(error.to_string()),
+                                error: Some(message),
                             },
                         );
                         continue;
@@ -781,8 +904,9 @@ fn start_session_monitor(app: AppHandle) {
             };
 
             if last_session_id.as_deref() != Some(active.session_id.as_str()) {
+                reconcile_pending_exits(&app, &mut pending_processes, &mut closed_this_session);
                 publish_pending_closures(&app, &HashMap::new());
-                publish_closed_apps(&app, &closed_this_session);
+                let publish_result = publish_closed_apps(&app, &closed_this_session);
                 closed_this_session.clear();
                 pending_processes.clear();
                 last_session_id = Some(active.session_id.clone());
@@ -791,7 +915,7 @@ fn start_session_monitor(app: AppHandle) {
                     EnforcementHealth {
                         session_id: Some(active.session_id.clone()),
                         healthy: false,
-                        error: None,
+                        error: publish_result.as_ref().err().cloned(),
                     },
                 );
             }

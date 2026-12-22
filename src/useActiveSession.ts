@@ -206,7 +206,9 @@ export function useActiveSession() {
       const outcome = await invoke<ReopenOutcome>("reopen_closed_apps", {
         batchId: closedBatchId,
       });
-      // Entries that failed to relaunch stay listed for retry/dismiss.
+      // Entries that failed to relaunch stay listed for retry/dismiss,
+      // paired with the backend's current batch id for the merged list.
+      setClosedBatchId(outcome.batch_id);
       setClosedApps(outcome.failed);
       if (outcome.failed.length === 0) {
         await fetchClosedApps();
