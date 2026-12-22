@@ -15,7 +15,7 @@ This checklist is the manual complement to the Windows CI workflow. CI verifies 
 
 - [ ] Start a session with an allowed application already open; confirm it remains open.
 - [ ] Start a session with a disallowed application already open; confirm it receives a graceful close request first.
-- [ ] Verify a disallowed application that ignores the close request is handled after the 10-second grace period, with a warning in the last 5 seconds.
+- [ ] Verify a disallowed application that ignores the close request is handled after the 5-second grace period, with a warning countdown throughout.
 - [ ] Confirm Zanshin, Explorer, Task Manager, and Windows system processes are not terminated.
 - [ ] Open a disallowed application during a session; confirm enforcement catches it.
 - [ ] Confirm enforcement stops when a session ends or expires.

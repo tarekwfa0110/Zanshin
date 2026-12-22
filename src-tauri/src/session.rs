@@ -45,7 +45,7 @@ pub struct ClosedApp {
 
 /// Grace period between the graceful close request and the force kill,
 /// and how many seconds before the kill the UI starts warning.
-pub(crate) const CLOSE_GRACE_SECS: u64 = 10;
+pub(crate) const CLOSE_GRACE_SECS: u64 = 5;
 pub(crate) const CLOSE_WARNING_SECS: u64 = 5;
 
 #[derive(Debug, Clone)]

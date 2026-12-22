@@ -43,15 +43,16 @@ checkbox list, relaunched via `ShellExecuteW` (see 1.2). Caveat to
 communicate in UI/docs: this restarts the app fresh; document recovery is
 the app's own responsibility.
 
-### 0.3 Warn before closing — ✅ implemented (grace shortened to 10s)
-Grace period shortened from 30s to 10s (`CLOSE_GRACE_SECS`). The session
-view warns in the last 5 seconds ("X will close in Ns — save your work
+### 0.3 Warn before closing — ✅ implemented (grace shortened to 5s)
+Grace period shortened from 30s to 5s (`CLOSE_GRACE_SECS`). The session
+view warns throughout the countdown ("X will close in Ns — save your work
 now") from the monitor's pending-closure list. Tray notification and
 "Allow this app"/"Close now" actions come with Phase 4.
 
-### 0.4 Open allowed site from Zanshin
-Add "Open in browser" on allowed websites in the prep/session views
-(opener plugin). Works because of 0.1.
+### 0.4 Open allowed site from Zanshin — ✅ implemented
+Allowed-website chips in the prep and activity-detail dialogs are now
+buttons that open the site in the default browser (opener plugin).
+Works during a session because of 0.1.
 
 ## Phase 1 — Replace PowerShell enforcement with Win32 APIs (Rust `windows` crate)
 
