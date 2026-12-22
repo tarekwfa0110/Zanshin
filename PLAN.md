@@ -1,0 +1,184 @@
+# Zanshin product plan
+
+Goal: take Zanshin from a working prototype to a real-life desktop application.
+Ordered by user impact; each phase is shippable on its own.
+
+## Current state (verified in code)
+
+- App enforcement shells out to PowerShell: a scan script (`LIST_SCRIPT`), a
+  session-guard snippet, an inline C# `EnumWindows`/`PostMessage(WM_CLOSE)`
+  fallback compiled with `Add-Type`, and a kill script — all in
+  `src-tauri/src/session.rs`, transported as base64 JSON (hence the
+  `policy_fits_enforcement_transport` size limit).
+- Recommendations are a simple score in `src/App.tsx` (`scoreActivity`):
+  proximity to `typical_time` plus a short-duration bonus; top 3 shown.
+- Allowed apps/websites are free-text comma inputs (`src/FormModal.tsx`).
+- The browser is treated like any other app: unless the user lists it in
+  Allowed apps, enforcement closes it — even when the session's purpose is
+  to visit allowed websites in that browser.
+- Apps closed by enforcement are never reopened when the session ends.
+- Website blocking is Chrome/Edge only (MV3 service worker +
+  `declarativeNetRequest`); Firefox and Chromium forks are unsupported.
+- No tray icon, notifications, autostart, pause/extend, session history,
+  settings page, or onboarding. CSP is `null`.
+
+---
+
+## Phase 0 — Maturity quick wins (do first, small, high impact)
+
+### 0.1 Browser-as-carrier exemption
+During an active session, exempt known browser executables
+(`msedge.exe`, `chrome.exe`, `brave.exe`, `firefox.exe`, `opera.exe`,
+`arc.exe`) from app closing whenever the activity has an allowed-website
+list or Focus Guard is connected. Website destinations stay restricted by
+the extension's DNR rules, so opening the browser can no longer be
+immediately closed by enforcement. Show this in the prep dialog
+("Your browser stays open; only allowed sites load").
+
+### 0.2 Reopen closed apps after the session
+Before enforcement closes a disallowed app, record
+`{ exe path, window title, window placement }` in persisted session state.
+On session end/expiry, offer "Reopen the N apps Zanshin closed" with a
+checkbox list, relaunched via `ShellExecuteW` (see 1.2). Caveat to
+communicate in UI/docs: this restarts the app fresh; document recovery is
+the app's own responsibility.
+
+### 0.3 Warn before closing
+Toast + tray notification 30s before the grace-period kill
+("X will close in 30 seconds — save your work"), with "Allow this app"
+and "Close now" actions. Today closing is silent.
+
+### 0.4 Open allowed site from Zanshin
+Add "Open in browser" on allowed websites in the prep/session views
+(opener plugin). Works because of 0.1.
+
+## Phase 1 — Replace PowerShell enforcement with Win32 APIs (Rust `windows` crate)
+
+Replace every script in `session.rs` with direct Win32 calls from the
+existing enforcement loop. Keep the `PowerShellRunner` trait shape
+(rename to `EnforcementRunner`) so loop logic/grace handling is untouched;
+delete `scan_script`, base64 transport, `SESSION_GUARD`, `Add-Type`
+snippet, and the 28,000-char transport limit.
+
+| Need today (PowerShell) | Win32 API |
+|---|---|
+| `Get-Process` scan (visible apps) | `CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS)` + `Process32FirstW/NextW` for pid/name; `EnumWindows` + `GetWindowThreadProcessId` + `IsWindowVisible` to keep only windowed processes |
+| exe name / full path | `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` + `QueryFullProcessImageNameW` |
+| `StartTime.ToFileTimeUtc()` identity check | `GetProcessTimes` → creation `FILETIME` (same tick identity, PID-reuse safe) |
+| `CloseMainWindow()` | `PostMessageW(hwnd, WM_CLOSE)` |
+| Inline C# `RequestClose` fallback | Same logic natively: `EnumWindows`, prefer first visible+enabled window of the pid, else first visible |
+| `Stop-Process -Force` after grace | `TerminateProcess` |
+| Session re-validation before acting (`SESSION_GUARD`) | Keep in Rust: re-read `active_session.json` and compare `session_id` + `ends_at` before posting/killing |
+| (new, for 0.2) window placement | `GetWindowPlacement` / `GetWindowRect`, `IsIconic/IsZoomed`, `MonitorFromWindow`, `GetMonitorInfoW` |
+
+Notes: prefer the `windows` crate (safe wrappers) over raw `windows-sys`
+where possible; all `unsafe` blocks get a `// SAFETY:` comment. UWP/Store
+apps whose image name is `ApplicationFrameHost.exe` are a known limitation
+— document it; activation via `IApplicationActivationManager` is a
+later enhancement. Expected wins: no console flashes, no 15s PowerShell
+timeouts, faster scans (timer-friendly), no script-size limits, works if
+PowerShell is restricted by policy.
+
+## Phase 2 — Pickers instead of typing (apps & websites dropdowns)
+
+New backend commands feeding combobox/multi-select UI in the activity form;
+free-text entry remains as fallback.
+
+### Apps (`get_app_candidates`)
+Merge, dedupe by exe name, grouped in the UI:
+1. **Running apps** — reuse Phase 1 enumeration (`QueryFullProcessImageNameW`).
+2. **Installed apps** — Uninstall registry keys
+   (`HKLM\...\Uninstall`, `HKLM\...\WOW6432Node\...\Uninstall`,
+   `HKCU\...\Uninstall`: DisplayName/DisplayIcon/InstallLocation) via
+   `RegOpenKeyExW/RegEnumKeyExW/RegQueryValueExW`, plus App Paths
+   (`HKLM\Software\Microsoft\Windows\CurrentVersion\App Paths`) for
+   name→exe mapping.
+3. **Start Menu shortcuts** — `SHGetKnownFolderPath(FOLDERID_Programs)`
+   (+ Common Programs), resolve `.lnk` via `IShellLink`/`IPersistFile`.
+Later: real icons via `SHGetFileInfoW`; Store apps via
+`Windows.Management.Deployment.PackageManager` (WinRT) if needed.
+
+### Websites (`get_website_candidates`)
+1. Domains already used in other activities (canonicalized).
+2. Browser bookmarks, read-only and opt-in: Chrome/Edge `Bookmarks` JSON
+   under the user-data dir; Firefox `places.sqlite` (copy-then-read,
+   `moz_places` domains only).
+3. A small bundled list of common study/work domains.
+Never read browsing history silently; manual domain entry and existing
+validation stay.
+
+## Phase 3 — Recommendation algorithm v1 + session history
+
+Prerequisite: persist session history (activity, start/end, completed or
+ended early, started-app violations) — needed for any learning and for
+stats in Phase 4.
+
+Replace `scoreActivity` with a transparent, weighted, unit-tested scorer:
+- **Time fit** — Gaussian falloff around `typical_time` instead of linear.
+- **Now-fit** — duration vs. time left today / user-set available window.
+- **History** — recency (not done recently), frequency, completion rate.
+- **Variety** — penalize the category done most recently.
+- **Explainability** — surface the top reason as a chip
+  ("Usual at this time", "Not done in 3 days", "Short session").
+Outputs: ranked top 3, deterministic tie-breaks, no repeat of the
+just-finished activity. Tune weights later from history once data exists.
+
+## Phase 4 — Real-life polish
+
+- **Tray icon** (Tauri `tray-icon`): show remaining time, pause/end from
+  tray, hide-on-close instead of quit.
+- **Notifications** (`tauri-plugin-notification`): session start, 5-min
+  warning, expiry, blocked-app attempts.
+- **Autostart** (`tauri-plugin-autostart`, opt-in) + **single-instance**
+  + **window-state** plugins.
+- **Session controls**: pause (freeze enforcement + timer), extend
+  (+10/25 min), break timer inside long sessions.
+- **Settings page**: grace period, protected apps, browser exemption
+  toggle, restore-closed-apps default, notification toggles.
+- **Onboarding wizard**: detect extension installed/connected and native
+  host registered; link to exact steps (replaces README-only setup).
+- **Diagnostics view**: enforcement health, native-host/manifest status,
+  recent enforcement actions (what was closed and why).
+- **History & stats**: completed sessions, focus minutes per activity.
+- Hygiene: set a real CSP (currently `null`), consistent empty/error
+  states, keyboard shortcuts, full manual-cleanup of mojibake characters.
+
+## Phase 5 — Browser coverage + distribution
+
+### 5.1 Browsers beyond Chrome/Edge
+- **Firefox**: DNR available since FF113; MV3 there has no service
+  workers — ship a variant using an event-page background script and
+  `browser_specific_settings.gecko`. Native messaging works but the
+  registration differs: manifest uses `allowed_extensions` (add-on ID)
+  instead of `allowed_origins`, and the registry key is
+  `HKCU\Software\Mozilla\NativeMessagingHosts`. Extend the install script
+  + host manifest generation; test matrix: Chrome, Edge, Brave, Firefox.
+- **Brave/Opera/Arc (Chromium forks)**: add their
+  `NativeMessagingHosts` registry keys (e.g. `BraveSoftware\Brave-Browser`)
+  to the installer script — same extension, same host.
+- Safari: out of scope (needs macOS + signed app).
+
+### 5.2 Shipping (already tracked in `todo.md`)
+Code signing (removes SmartScreen warnings; also reduces AV heuristics
+fired by process termination), `tauri-plugin-updater` auto-updates with
+signed artifacts, and publishing the extension to Chrome Web Store /
+Edge Add-ons so users skip Developer-mode unpacked installs.
+
+---
+
+## Sequencing & dependencies
+
+0 (browser carrier, reopen, warn) → 1 (no more PowerShell) →
+2 (pickers, reuses 1's enumeration) → 3 (history then recommender) →
+4 (tray/notifications/settings) → 5 (Firefox/forks, signing, updater).
+
+## Risks & open questions
+
+- AV/EDR heuristics may flag `TerminateProcess` loops; mitigated by code
+  signing (5.2) and by preferring graceful `WM_CLOSE`.
+- UWP/Store apps share `ApplicationFrameHost.exe` — per-app restore may
+  be inaccurate; document and handle gracefully.
+- Reading browser bookmarks touches user data: opt-in only, domains
+  extracted locally, never uploaded (app stays fully offline).
+- `windows` crate feature surface is large; enable only needed features
+  to control compile time/size.
