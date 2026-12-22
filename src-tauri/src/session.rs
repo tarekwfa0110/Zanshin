@@ -48,10 +48,15 @@ pub struct ClosedApp {
 pub(crate) const CLOSE_GRACE_SECS: u64 = 5;
 pub(crate) const CLOSE_WARNING_SECS: u64 = 5;
 
+pub type PendingProcesses = HashMap<(u32, i64), PendingClose>;
+
 #[derive(Debug, Clone)]
 pub struct PendingClose {
     pub requested_at: Instant,
     pub name: String,
+    pub path: Option<String>,
+    pub title: Option<String>,
+    pub kill_sent: bool,
 }
 
 pub(crate) fn record_closed_app(closed: &mut Vec<ClosedApp>, app: ClosedApp) {
@@ -162,20 +167,13 @@ const MAX_ENFORCEMENT_SCRIPT_LENGTH: usize = 28_000;
 // processes are deliberately excluded because they cannot receive WM_CLOSE.
 // StartTime identifies a specific process instance so a recycled PID is never
 // mistaken for the process that was classified.
-/// Browsers that carry the website session. When an activity allows
-/// websites, exempting the browser from app enforcement lets the user
-/// actually open it; Focus Guard's declarative rules still restrict
-/// which destinations load inside it.
-pub(crate) const BROWSER_CARRIER_EXEMPTIONS: &[&str] = &[
-    "chrome.exe",
-    "msedge.exe",
-    "brave.exe",
-    "firefox.exe",
-    "opera.exe",
-    "arc.exe",
-    "vivaldi.exe",
-    "chromium.exe",
-];
+/// Browsers that carry the website session and have supported Focus
+/// Guard website enforcement (Chrome and Edge only). When an activity
+/// allows websites, exempting the browser from app enforcement lets the
+/// user actually open it. This does not guarantee destinations are
+/// restricted: that also requires the extension to be installed,
+/// connected, and applied to the profile in use.
+pub(crate) const BROWSER_CARRIER_EXEMPTIONS: &[&str] = &["chrome.exe", "msedge.exe"];
 
 const LIST_SCRIPT: &str = r#"
       [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
@@ -325,11 +323,12 @@ pub(crate) fn wait_with_output_timeout(
 pub fn enforce_allowed_apps(
     allowed_apps: &[String],
     exempt_browsers: bool,
-    pending: &mut HashMap<(u32, i64), PendingClose>,
+    pending: &mut PendingProcesses,
     closed_apps: &mut Vec<ClosedApp>,
+    on_pending_change: &mut dyn FnMut(&PendingProcesses),
     runner: &mut dyn PowerShellRunner,
 ) -> Result<EnforcementOutcome, String> {
-    use std::collections::{hash_map::Entry, HashSet};
+    use std::collections::HashSet;
 
     #[derive(Deserialize)]
     struct ProcessInfo {
@@ -358,11 +357,51 @@ pub fn enforce_allowed_apps(
         .iter()
         .map(|process| (process.id, process.created_at))
         .collect();
-    pending.retain(|identity, _| current.contains(identity));
+
+    // Processes that vanished from the visible scan may have exited, or
+    // may merely have lost their main window. Only record recovery details
+    // once the identified process instance is confirmed gone; keep waiting
+    // (and re-checking) while the same instance is still alive.
+    let stale: Vec<(u32, i64)> = pending
+        .keys()
+        .filter(|identity| !current.contains(*identity))
+        .copied()
+        .collect();
+    for (pid, created) in stale {
+        let identity = (pid, created);
+        let check_script = format!(
+            "{guard}\ntry {{ $p = Get-Process -Id {pid} -ErrorAction Stop; if ($p.StartTime.ToFileTimeUtc() -ne {created}) {{ exit 0 }}; exit 1 }} catch {{ exit 0 }}",
+            guard = SESSION_GUARD,
+            pid = pid,
+            created = created
+        );
+        match runner.run(&check_script) {
+            Ok(output) if output.status.success() => {
+                if let Some(close) = pending.remove(&identity) {
+                    record_closed_app(
+                        closed_apps,
+                        ClosedApp {
+                            name: close.name,
+                            path: close.path,
+                            title: close.title,
+                        },
+                    );
+                    on_pending_change(pending);
+                }
+            }
+            Ok(_) => {}
+            Err(RunnerError::SessionInactive) => {
+                return Ok(EnforcementOutcome::SessionInactive);
+            }
+            Err(RunnerError::Failed(message)) => return Err(message),
+        }
+    }
 
     for process in processes {
-        match pending.entry((process.id, process.created_at)) {
-            Entry::Vacant(entry) => {
+        let identity = (process.id, process.created_at);
+        let mut changed = false;
+        match pending.entry(identity) {
+            std::collections::hash_map::Entry::Vacant(entry) => {
                 let close_script = format!(
                     "{guard}\ntry {{ $p = Get-Process -Id {pid} -ErrorAction Stop; if ($p.MainWindowHandle -eq 0) {{ exit 1 }}; if ($p.StartTime.ToFileTimeUtc() -ne {created}) {{ exit 1 }}; if ($p.CloseMainWindow()) {{ exit 0 }}; $p.Refresh(); if ($p.HasExited -or $p.MainWindowHandle -eq 0) {{ exit 1 }}; {fallback}\nif ([ZanshinWindow]::RequestClose({pid})) {{ exit 0 }}; exit 1 }} catch {{ exit 1 }}",
                     guard = SESSION_GUARD,
@@ -372,21 +411,20 @@ pub fn enforce_allowed_apps(
                 );
                 match runner.run(&close_script) {
                     Ok(output) if output.status.success() => {
-                        record_closed_app(
-                            closed_apps,
-                            ClosedApp {
-                                name: process.name.clone(),
-                                path: process.path.clone(),
-                                title: process
-                                    .title
-                                    .clone()
-                                    .filter(|title| !title.trim().is_empty()),
-                            },
-                        );
+                        // A successful close request only starts the grace
+                        // period; the recovery record is written once the
+                        // process exit is confirmed above.
                         entry.insert(PendingClose {
                             requested_at: Instant::now(),
                             name: process.name.clone(),
+                            path: process.path.clone(),
+                            title: process
+                                .title
+                                .clone()
+                                .filter(|title| !title.trim().is_empty()),
+                            kill_sent: false,
                         });
+                        changed = true;
                     }
                     Err(RunnerError::SessionInactive) => {
                         return Ok(EnforcementOutcome::SessionInactive);
@@ -395,12 +433,14 @@ pub fn enforce_allowed_apps(
                     Ok(_) => {}
                 }
             }
-            Entry::Occupied(entry) => {
-                if entry.get().requested_at.elapsed() >= Duration::from_secs(CLOSE_GRACE_SECS) {
+            std::collections::hash_map::Entry::Occupied(mut entry) => {
+                let due = !entry.get().kill_sent
+                    && entry.get().requested_at.elapsed() >= Duration::from_secs(CLOSE_GRACE_SECS);
+                if due {
                     // The same process instance is still a visible, disallowed
-                    // desktop app after its grace period. PID and
-                    // creation time are numeric and never interpolated from
-                    // user input.
+                    // desktop app after its grace period. PID and creation time
+                    // are numeric and never interpolated from user input. The
+                    // entry stays pending until the exit check confirms closure.
                     let kill_script = format!(
                         "{guard}\ntry {{ $p = Get-Process -Id {pid} -ErrorAction Stop; if ($p.StartTime.ToFileTimeUtc() -ne {created}) {{ exit 0 }}; if ($p.MainWindowHandle -eq 0) {{ exit 0 }}; Stop-Process -Id {pid} -Force -ErrorAction Stop; exit 0 }} catch {{ exit 0 }}",
                         guard = SESSION_GUARD,
@@ -408,15 +448,20 @@ pub fn enforce_allowed_apps(
                         created = process.created_at
                     );
                     match runner.run(&kill_script) {
-                        Ok(_) => {}
+                        Ok(_) => {
+                            entry.get_mut().kill_sent = true;
+                            changed = true;
+                        }
                         Err(RunnerError::SessionInactive) => {
                             return Ok(EnforcementOutcome::SessionInactive);
                         }
                         Err(RunnerError::Failed(message)) => return Err(message),
                     }
-                    entry.remove();
                 }
             }
+        }
+        if changed {
+            on_pending_change(pending);
         }
     }
 
@@ -427,8 +472,9 @@ pub fn enforce_allowed_apps(
 pub fn enforce_allowed_apps(
     _allowed_apps: &[String],
     _exempt_browsers: bool,
-    _pending: &mut HashMap<(u32, i64), PendingClose>,
+    _pending: &mut PendingProcesses,
     _closed_apps: &mut Vec<ClosedApp>,
+    _on_pending_change: &mut dyn FnMut(&PendingProcesses),
     _runner: &mut dyn PowerShellRunner,
 ) -> Result<EnforcementOutcome, String> {
     Ok(EnforcementOutcome::Completed)
@@ -523,7 +569,8 @@ mod tests {
         let decoded_with = base64_decode_for_test(&with);
         assert!(decoded_with.contains("chrome.exe"));
         assert!(decoded_with.contains("msedge.exe"));
-        assert!(decoded_with.contains("firefox.exe"));
+        assert!(!decoded_with.contains("firefox.exe"));
+        assert!(!decoded_with.contains("brave.exe"));
     }
 
     #[test]
@@ -560,18 +607,28 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn enforcement_records_apps_it_closes() {
-        use super::{enforce_allowed_apps, PendingClose, PowerShellRunner, RunnerError};
+        use super::{enforce_allowed_apps, PendingProcesses, PowerShellRunner, RunnerError};
         use std::collections::HashMap;
         use std::process::Output;
 
-        struct FakeRunner;
+        struct FakeRunner {
+            scans: u32,
+        }
         impl PowerShellRunner for FakeRunner {
             fn run(&mut self, script: &str) -> Result<Output, RunnerError> {
                 let stdout = if script.contains("CloseMainWindow") {
                     Vec::new()
+                } else if script.contains("Get-Process |") {
+                    self.scans += 1;
+                    if self.scans == 1 {
+                        br#"[{"id":123,"created_at":456,"name":"zed.exe","path":"C:\\Apps\\Zed.exe","title":"Zed"}]"#
+                            .to_vec()
+                    } else {
+                        b"[]".to_vec()
+                    }
                 } else {
-                    br#"[{"id":123,"created_at":456,"name":"zed.exe","path":"C:\\Apps\\Zed.exe","title":"Zed"}]"#
-                        .to_vec()
+                    // Exit-confirmation check succeeds (process gone).
+                    Vec::new()
                 };
                 let base = std::process::Command::new("cmd")
                     .args(["/C", "exit", "0"])
@@ -585,9 +642,34 @@ mod tests {
             }
         }
 
-        let mut pending: HashMap<(u32, i64), PendingClose> = HashMap::new();
+        let mut pending: PendingProcesses = HashMap::new();
         let mut closed = Vec::new();
-        enforce_allowed_apps(&[], false, &mut pending, &mut closed, &mut FakeRunner).unwrap();
+        let mut runner = FakeRunner { scans: 0 };
+        let mut on_change = |_pending: &PendingProcesses| {};
+        // First pass only delivers the close request; nothing is recorded
+        // as closed yet.
+        enforce_allowed_apps(
+            &[],
+            false,
+            &mut pending,
+            &mut closed,
+            &mut on_change,
+            &mut runner,
+        )
+        .unwrap();
+        assert!(closed.is_empty());
+        assert_eq!(pending.len(), 1);
+        // Second pass: the process is gone from the scan and the exit
+        // check confirms it, so the recovery record is written now.
+        enforce_allowed_apps(
+            &[],
+            false,
+            &mut pending,
+            &mut closed,
+            &mut on_change,
+            &mut runner,
+        )
+        .unwrap();
         assert_eq!(
             closed,
             vec![ClosedApp {

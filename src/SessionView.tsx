@@ -111,10 +111,17 @@ export default function SessionView({
           </p>
         )}
         {pendingClosures
-          .filter((close) => close.seconds_left <= 5)
+          .map((close) => ({
+            ...close,
+            secondsLeft: Math.max(
+              0,
+              Math.ceil(close.expires_at - Math.floor(Date.now() / 1000)),
+            ),
+          }))
+          .filter((close) => close.secondsLeft <= 5)
           .map((close) => (
-            <p key={close.name} role="alert" className="callout warning s-callout">
-              {close.name} will close in {close.seconds_left}s — save your work now.
+            <p key={`${close.name}:${close.expires_at}`} role="alert" className="callout warning s-callout">
+              {close.name} will close in {close.secondsLeft}s — save your work now.
             </p>
           ))}
         {sessionError && (

@@ -13,6 +13,16 @@ export type ClosedApp = {
     title: string | null;
 };
 
+export type ClosedAppsBatch = {
+    batch_id: number;
+    apps: ClosedApp[];
+};
+
+export type ReopenOutcome = {
+    launched: number;
+    failed: ClosedApp[];
+};
+
 export type ActiveSession = {
     session_id: string;
     activity: Activity;

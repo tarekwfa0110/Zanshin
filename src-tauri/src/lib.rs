@@ -8,12 +8,29 @@ pub fn canonicalize_allowed_websites(entries: &[String]) -> Vec<String> {
 struct ActivityStorageLock(Mutex<()>);
 struct FocusSessionLock(Mutex<()>);
 struct EnforcementHealthState(Mutex<EnforcementHealth>);
-struct ClosedAppsState(Mutex<Vec<session::ClosedApp>>);
+#[derive(Clone, Default)]
+struct RecoveryData {
+    batch_id: u64,
+    apps: Vec<ClosedApp>,
+}
+struct ClosedAppsState(Mutex<RecoveryData>);
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct ClosedAppsSnapshot {
+    batch_id: u64,
+    apps: Vec<ClosedApp>,
+}
+
+#[derive(Clone, serde::Serialize)]
+struct ReopenOutcome {
+    launched: usize,
+    failed: Vec<ClosedApp>,
+}
 
 #[derive(Clone, Default, serde::Serialize)]
 struct PendingClosure {
     name: String,
-    seconds_left: u64,
+    expires_at: u64,
 }
 struct PendingClosuresState(Mutex<Vec<PendingClosure>>);
 
@@ -27,8 +44,8 @@ struct EnforcementHealth {
 use fs2::FileExt;
 use session::{
     enforce_allowed_apps, new_session_id, read_active_session, unix_now, write_active_session,
-    ActiveSession, ClosedApp, EnforcementOutcome, PendingClose, PowerShellRunner,
-    ReadActiveSessionError, RunnerError,
+    ActiveSession, ClosedApp, EnforcementOutcome, PowerShellRunner, ReadActiveSessionError,
+    RunnerError,
 };
 use std::{collections::HashMap, time::Duration};
 use std::{
@@ -472,26 +489,93 @@ impl PowerShellRunner for SessionEnforcementRunner<'_> {
     }
 }
 
+fn closed_apps_file(app: &AppHandle) -> Result<PathBuf, String> {
+    Ok(app_data_dir(app)?.join("closed_apps.json"))
+}
+
+fn persist_closed_apps(app: &AppHandle, data: &RecoveryData) {
+    let Ok(path) = closed_apps_file(app) else {
+        return;
+    };
+    if data.apps.is_empty() {
+        let _ = fs::remove_file(&path);
+        return;
+    }
+    let snapshot = ClosedAppsSnapshot {
+        batch_id: data.batch_id,
+        apps: data.apps.clone(),
+    };
+    if let Ok(bytes) = serde_json::to_vec(&snapshot) {
+        let _ = write_atomically(&path, &bytes);
+    }
+}
+
+/// Merge newly confirmed closures into the retained recovery list and
+/// persist it. Merging (rather than replacing) means a partial publish
+/// can never discard history from an earlier pass, and the list survives
+/// an app restart until the UI explicitly reopens or dismisses it.
 fn publish_closed_apps(app: &AppHandle, closed: &[ClosedApp]) {
     if closed.is_empty() {
         return;
     }
-    if let Ok(mut state) = app.state::<ClosedAppsState>().0.lock() {
-        *state = closed.to_vec();
+    let managed = app.state::<ClosedAppsState>();
+    let changed = {
+        let Ok(mut state) = managed.0.lock() else {
+            return;
+        };
+        let before = state.apps.len();
+        for entry in closed {
+            session::record_closed_app(&mut state.apps, entry.clone());
+        }
+        if state.apps.len() == before {
+            false
+        } else {
+            state.batch_id += 1;
+            true
+        }
+    };
+    if changed {
+        if let Ok(state) = managed.0.lock() {
+            persist_closed_apps(app, &state);
+        }
     }
 }
 
-fn publish_pending_closures(app: &AppHandle, pending: &HashMap<(u32, i64), PendingClose>) {
+fn load_closed_apps(app: &AppHandle) {
+    let Ok(path) = closed_apps_file(app) else {
+        return;
+    };
+    let Ok(contents) = fs::read_to_string(&path) else {
+        return;
+    };
+    if let Ok(snapshot) = serde_json::from_str::<ClosedAppsSnapshot>(&contents) {
+        if let Ok(mut state) = app.state::<ClosedAppsState>().0.lock() {
+            *state = RecoveryData {
+                batch_id: snapshot.batch_id,
+                apps: snapshot.apps,
+            };
+        }
+    }
+}
+
+fn publish_pending_closures(app: &AppHandle, pending: &session::PendingProcesses) {
+    let now = unix_now();
     let mut closures: Vec<PendingClosure> = pending
         .values()
-        .map(|close| PendingClosure {
-            name: close.name.clone(),
-            seconds_left: session::CLOSE_GRACE_SECS
-                .saturating_sub(close.requested_at.elapsed().as_secs()),
+        .filter_map(|close| {
+            let remaining =
+                session::CLOSE_GRACE_SECS.saturating_sub(close.requested_at.elapsed().as_secs());
+            if remaining > session::CLOSE_WARNING_SECS {
+                None
+            } else {
+                Some(PendingClosure {
+                    name: close.name.clone(),
+                    expires_at: now + remaining,
+                })
+            }
         })
         .collect();
-    closures.retain(|close| close.seconds_left <= session::CLOSE_WARNING_SECS);
-    closures.sort_by_key(|close| close.seconds_left);
+    closures.sort_by_key(|close| close.expires_at);
     if let Ok(mut state) = app.state::<PendingClosuresState>().0.lock() {
         *state = closures;
     }
@@ -509,62 +593,94 @@ fn get_pending_closures(
 }
 
 #[tauri::command]
-fn get_closed_apps(state: State<'_, ClosedAppsState>) -> Result<Vec<ClosedApp>, String> {
+fn get_closed_apps(state: State<'_, ClosedAppsState>) -> Result<ClosedAppsSnapshot, String> {
     state
         .0
         .lock()
-        .map(|closed| closed.clone())
+        .map(|data| ClosedAppsSnapshot {
+            batch_id: data.batch_id,
+            apps: data.apps.clone(),
+        })
         .map_err(|_| "Closed-app list is unavailable.".to_string())
 }
 
 #[tauri::command]
-fn dismiss_closed_apps(state: State<'_, ClosedAppsState>) -> Result<(), String> {
-    state
-        .0
-        .lock()
-        .map(|mut closed| closed.clear())
-        .map_err(|_| "Closed-app list is unavailable.".to_string())
+fn dismiss_closed_apps(
+    app: AppHandle,
+    state: State<'_, ClosedAppsState>,
+    batch_id: u64,
+) -> Result<(), String> {
+    {
+        let mut guard = state
+            .0
+            .lock()
+            .map_err(|_| "Closed-app list is unavailable.".to_string())?;
+        if guard.batch_id != batch_id {
+            return Err("The closed-app list changed; review the updated list.".to_string());
+        }
+        guard.apps.clear();
+        guard.batch_id += 1;
+        persist_closed_apps(&app, &guard);
+    }
+    Ok(())
 }
 
 #[tauri::command]
-fn reopen_closed_apps(state: State<'_, ClosedAppsState>) -> Result<usize, String> {
+fn reopen_closed_apps(
+    app: AppHandle,
+    state: State<'_, ClosedAppsState>,
+    batch_id: u64,
+) -> Result<ReopenOutcome, String> {
     let closed: Vec<ClosedApp> = {
         let mut guard = state
             .0
             .lock()
             .map_err(|_| "Closed-app list is unavailable.".to_string())?;
-        std::mem::take(&mut *guard)
+        if guard.batch_id != batch_id {
+            return Err("The closed-app list changed; review the updated list.".to_string());
+        }
+        guard.batch_id += 1;
+        std::mem::take(&mut guard.apps)
     };
     let mut launched = 0;
-    for app in &closed {
-        let Some(path) = app.path.as_deref() else {
-            continue;
-        };
-        let path_buf = PathBuf::from(path);
-        if !path_buf.is_absolute()
-            || !path_buf
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
-            || !path_buf.is_file()
-        {
-            continue;
-        }
-        if std::process::Command::new(path_buf)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .is_ok()
-        {
+    let mut failed: Vec<ClosedApp> = Vec::new();
+    for entry in &closed {
+        let launched_ok = entry.path.as_deref().is_some_and(|path| {
+            let path_buf = PathBuf::from(path);
+            path_buf.is_absolute()
+                && path_buf
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+                && path_buf.is_file()
+                && std::process::Command::new(path_buf)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .is_ok()
+        });
+        if launched_ok {
             launched += 1;
+        } else {
+            failed.push(entry.clone());
         }
     }
-    Ok(launched)
+    // Retain entries that could not be relaunched so the user can see
+    // what still needs attention and retry or dismiss them explicitly.
+    {
+        let mut guard = state
+            .0
+            .lock()
+            .map_err(|_| "Closed-app list is unavailable.".to_string())?;
+        guard.apps = failed.clone();
+        persist_closed_apps(&app, &guard);
+    }
+    Ok(ReopenOutcome { launched, failed })
 }
 
 fn start_session_monitor(app: AppHandle) {
     std::thread::spawn(move || {
-        let mut pending_processes: HashMap<(u32, i64), PendingClose> = HashMap::new();
+        let mut pending_processes: session::PendingProcesses = HashMap::new();
         let mut closed_this_session: Vec<ClosedApp> = Vec::new();
         let mut last_session_id: Option<String> = None;
         loop {
@@ -698,6 +814,9 @@ fn start_session_monitor(app: AppHandle) {
                 app: &app,
                 session_id: &active.session_id,
             };
+            let mut on_pending_change = |pending: &session::PendingProcesses| {
+                publish_pending_closures(&app, pending);
+            };
             let outcome = enforce_allowed_apps(
                 &active.activity.allowed_apps,
                 // Browsers carry the website session: keep them open when
@@ -707,9 +826,9 @@ fn start_session_monitor(app: AppHandle) {
                     .is_empty(),
                 &mut pending_processes,
                 &mut closed_this_session,
+                &mut on_pending_change,
                 &mut runner,
             );
-            publish_pending_closures(&app, &pending_processes);
             match outcome {
                 Ok(EnforcementOutcome::Completed) => set_enforcement_health(
                     &app,
@@ -741,9 +860,10 @@ pub fn run() {
         .manage(EnforcementHealthState(Mutex::new(
             EnforcementHealth::default(),
         )))
-        .manage(ClosedAppsState(Mutex::new(Vec::new())))
+        .manage(ClosedAppsState(Mutex::new(RecoveryData::default())))
         .manage(PendingClosuresState(Mutex::new(Vec::new())))
         .setup(|app| {
+            load_closed_apps(app.handle());
             start_session_monitor(app.handle().clone());
             Ok(())
         })

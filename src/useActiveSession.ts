@@ -1,6 +1,12 @@
 import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useRef, useState } from "react";
-import type { ActiveSession, Activity, ClosedApp } from "./Activity";
+import type {
+  ActiveSession,
+  Activity,
+  ClosedApp,
+  ClosedAppsBatch,
+  ReopenOutcome,
+} from "./Activity";
 
 type EnforcementHealth = {
   session_id: string | null;
@@ -10,7 +16,7 @@ type EnforcementHealth = {
 
 export type PendingClosure = {
   name: string;
-  seconds_left: number;
+  expires_at: number;
 };
 
 export function useActiveSession() {
@@ -174,45 +180,49 @@ export function useActiveSession() {
     }
   };
 
-  // When a session ends (ended early, expired, or replaced), the monitor
-  // publishes the apps enforcement closed; offer to reopen them.
-  const hadActiveSessionRef = useRef(false);
+  // While no session is active, poll the retained recovery list: the
+  // monitor may publish it after the UI noticed the session ended, and
+  // the backend keeps it until the user acts on this exact batch.
+  const [closedBatchId, setClosedBatchId] = useState(0);
+  const applyClosedBatch = (batch: ClosedAppsBatch) => {
+    setClosedBatchId(batch.batch_id);
+    setClosedApps(batch.apps);
+  };
+  const fetchClosedApps = () =>
+    invoke<ClosedAppsBatch>("get_closed_apps")
+      .then(applyClosedBatch)
+      .catch(() => {});
+
   useEffect(() => {
-    if (activeSession) {
-      hadActiveSessionRef.current = true;
-      return;
-    }
-    if (!hadActiveSessionRef.current) return;
-    hadActiveSessionRef.current = false;
-    let cancelled = false;
-    invoke<ClosedApp[]>("get_closed_apps")
-      .then((apps) => {
-        if (!cancelled) setClosedApps(apps);
-      })
-      .catch(() => {
-        if (!cancelled) setClosedApps([]);
-      });
-    return () => {
-      cancelled = true;
-    };
+    if (activeSession) return;
+    void fetchClosedApps();
+    const timer = window.setInterval(() => void fetchClosedApps(), 2000);
+    return () => window.clearInterval(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeSession]);
 
   const reopenClosedApps = async () => {
     try {
-      await invoke("reopen_closed_apps");
+      const outcome = await invoke<ReopenOutcome>("reopen_closed_apps", {
+        batchId: closedBatchId,
+      });
+      // Entries that failed to relaunch stay listed for retry/dismiss.
+      setClosedApps(outcome.failed);
+      if (outcome.failed.length === 0) {
+        await fetchClosedApps();
+      }
     } catch {
-      // Entries that could not be relaunched are cleared by the command;
-      // the banner dismisses either way.
+      // The displayed batch changed underneath us; adopt the current one.
+      await fetchClosedApps();
     }
-    setClosedApps([]);
   };
 
   const dismissClosedApps = async () => {
-    setClosedApps([]);
     try {
-      await invoke("dismiss_closed_apps");
+      await invoke("dismiss_closed_apps", { batchId: closedBatchId });
+      setClosedApps([]);
     } catch {
-      // Already cleared locally.
+      await fetchClosedApps();
     }
   };
 

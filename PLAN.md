@@ -13,10 +13,12 @@ Ordered by user impact; each phase is shippable on its own.
 - Recommendations are a simple score in `src/App.tsx` (`scoreActivity`):
   proximity to `typical_time` plus a short-duration bonus; top 3 shown.
 - Allowed apps/websites are free-text comma inputs (`src/FormModal.tsx`).
-- The browser is treated like any other app: unless the user lists it in
-  Allowed apps, enforcement closes it — even when the session's purpose is
-  to visit allowed websites in that browser.
-- Apps closed by enforcement are never reopened when the session ends.
+- Chrome/Edge are exempt from app closing while an activity has allowed
+  websites (Phase 0.1); the exemption depends only on that nonempty list,
+  not on Focus Guard being connected, so an unprotected browser profile
+  can stay open without destination restrictions.
+- Apps closed by enforcement are recorded and offered for reopening
+  (Reopen/Dismiss) after the session ends (Phase 0.2).
 - Website blocking is Chrome/Edge only (MV3 service worker +
   `declarativeNetRequest`); Firefox and Chromium forks are unsupported.
 - No tray icon, notifications, autostart, pause/extend, session history,
@@ -27,27 +29,41 @@ Ordered by user impact; each phase is shippable on its own.
 ## Phase 0 — Maturity quick wins (do first, small, high impact)
 
 ### 0.1 Browser-as-carrier exemption — ✅ implemented
-During an active session, exempt known browser executables
-(`msedge.exe`, `chrome.exe`, `brave.exe`, `firefox.exe`, `opera.exe`,
-`arc.exe`) from app closing whenever the activity has an allowed-website
-list or Focus Guard is connected. Website destinations stay restricted by
-the extension's DNR rules, so opening the browser can no longer be
-immediately closed by enforcement. Show this in the prep dialog
-("Your browser stays open; only allowed sites load").
+During an active session, exempt `chrome.exe`/`msedge.exe` (the browsers
+with supported Focus Guard enforcement) from app closing whenever the
+activity has a nonempty allowed-website list. The exemption depends on
+that list only — not on Focus Guard connectivity — so a browser whose
+profile has no active extension rules (extension absent, disconnected,
+or a different profile) stays open without destination restrictions.
+Destinations are restricted only when Focus Guard is installed,
+connected, and has applied the current session in that profile/browser;
+the prep dialog says so. Firefox is intentionally not exempt (support
+is future work, Phase 5) and remains subject to the allowed-app list.
 
 ### 0.2 Reopen closed apps after the session — ✅ implemented
-Before enforcement closes a disallowed app, record
-`{ exe path, window title, window placement }` in persisted session state.
-On session end/expiry, offer "Reopen the N apps Zanshin closed" with a
-checkbox list, relaunched via `ShellExecuteW` (see 1.2). Caveat to
-communicate in UI/docs: this restarts the app fresh; document recovery is
-the app's own responsibility.
+When enforcement closes a disallowed app, it records
+`{ name, exe path, window title }` — but only after the identified
+process exit is confirmed, not when the close request is delivered.
+The monitor merges confirmed records into a retained, persisted batch
+(`closed_apps.json`, batch-id checked by the UI commands); on session
+end/expiry the UI offers Reopen/Dismiss for that exact batch and
+relaunches via `Command::spawn`. Apps that fail to relaunch stay listed
+for retry. Future work: window placement capture/restore (Phase 1),
+per-app selection checkboxes, and relaunch via `ShellExecuteW` (see
+1.2). Caveat to communicate in UI/docs: this restarts the app fresh;
+document recovery is the app's own responsibility.
 
 ### 0.3 Warn before closing — ✅ implemented (grace shortened to 5s)
-Grace period shortened from 30s to 5s (`CLOSE_GRACE_SECS`). The session
-view warns throughout the countdown ("X will close in Ns — save your work
-now") from the monitor's pending-closure list. Tray notification and
-"Allow this app"/"Close now" actions come with Phase 4.
+Grace period shortened from 30s to 5s (`CLOSE_GRACE_SECS`). Note the
+distinction: enforcement sends the initial graceful close request
+(`CloseMainWindow()`/`WM_CLOSE`) immediately and only then creates the
+pending entry; the five-second grace runs from that request until
+force termination, not until the request itself. Each successful close
+request publishes its pending deadline immediately (absolute
+`expires_at`, so the frontend countdown stays accurate between polls),
+and the session view warns throughout ("X will close in Ns — save your
+work now"). Tray notification and "Allow this app"/"Close now" actions
+come with Phase 4.
 
 ### 0.4 Open allowed site from Zanshin — ✅ implemented
 Allowed-website chips in the prep and activity-detail dialogs are now

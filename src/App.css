@@ -109,7 +109,8 @@ main { animation: rise .6s var(--ease) both; }
   display: flex; flex-direction: column; gap: 8px;
 }
 .reopen-banner { display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
-.reopen-banner span { display: block; }
+.reopen-banner > div:first-child { min-width: 0; }
+.reopen-banner span { display: block; overflow-wrap: anywhere; }
 .reopen-actions { display: flex; align-items: center; gap: 12px; }
 .loading { margin: 8px 0; text-align: center; font: 400 15px/1.8 var(--serif); color: var(--muted); }
 
