@@ -29,16 +29,18 @@ Ordered by user impact; each phase is shippable on its own.
 ## Phase 0 — Maturity quick wins (do first, small, high impact)
 
 ### 0.1 Browser-as-carrier exemption — ✅ implemented
-During an active session, exempt `chrome.exe`/`msedge.exe` (the browsers
-with supported Focus Guard enforcement) from app closing whenever the
-activity has a nonempty allowed-website list. The exemption depends on
-that list only — not on Focus Guard connectivity — so a browser whose
-profile has no active extension rules (extension absent, disconnected,
-or a different profile) stays open without destination restrictions.
-Destinations are restricted only when Focus Guard is installed,
-connected, and has applied the current session in that profile/browser;
-the prep dialog says so. Firefox is intentionally not exempt (support
-is future work, Phase 5) and remains subject to the allowed-app list.
+During an active session, exempt only validly signed Google Chrome
+and Microsoft Edge executables from app closing whenever the activity
+has a nonempty allowed-website list. The exemption depends on that list
+only — not on Focus Guard connectivity — so a browser profile without
+the extension, with a disconnected host, or without rules for the
+current session stays open without destination restrictions. Website
+blocking applies only after Focus Guard is installed, connected, and
+has applied the current session in that profile/browser. Executables
+that merely use a Chrome/Edge process name but lack the expected valid
+publisher signature remain subject to the allowed-app list. Firefox
+and other unsupported browsers are not exempt and remain subject to
+the allowed-app list.
 
 ### 0.2 Reopen closed apps after the session — ✅ implemented
 When enforcement closes a disallowed app, it records
