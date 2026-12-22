@@ -26,7 +26,7 @@ Ordered by user impact; each phase is shippable on its own.
 
 ## Phase 0 — Maturity quick wins (do first, small, high impact)
 
-### 0.1 Browser-as-carrier exemption
+### 0.1 Browser-as-carrier exemption — ✅ implemented
 During an active session, exempt known browser executables
 (`msedge.exe`, `chrome.exe`, `brave.exe`, `firefox.exe`, `opera.exe`,
 `arc.exe`) from app closing whenever the activity has an allowed-website

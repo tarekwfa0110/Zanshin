@@ -128,10 +128,26 @@ const MAX_ENFORCEMENT_SCRIPT_LENGTH: usize = 28_000;
 // processes are deliberately excluded because they cannot receive WM_CLOSE.
 // StartTime identifies a specific process instance so a recycled PID is never
 // mistaken for the process that was classified.
+/// Browsers that carry the website session. When an activity allows
+/// websites, exempting the browser from app enforcement lets the user
+/// actually open it; Focus Guard's declarative rules still restrict
+/// which destinations load inside it.
+pub(crate) const BROWSER_CARRIER_EXEMPTIONS: &[&str] = &[
+    "chrome.exe",
+    "msedge.exe",
+    "brave.exe",
+    "firefox.exe",
+    "opera.exe",
+    "arc.exe",
+    "vivaldi.exe",
+    "chromium.exe",
+];
+
 const LIST_SCRIPT: &str = r#"
       [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
       $allowed = @((ConvertFrom-Json -InputObject $AllowedJson) | ForEach-Object { ([string]$_).ToLowerInvariant() })
-      $protected = @('explorer.exe','prodblock.exe','zanshin.exe','taskmgr.exe','powershell.exe','pwsh.exe','conhost.exe','windowsterminal.exe','sihost.exe','startmenuexperiencehost.exe','shellexperiencehost.exe','searchhost.exe','textinputhost.exe','lockapp.exe','dwm.exe','winlogon.exe','csrss.exe','services.exe','lsass.exe','smss.exe','system','registry')
+      $exempt = @((ConvertFrom-Json -InputObject $ExemptJson) | ForEach-Object { ([string]$_).ToLowerInvariant() })
+      $protected = @('explorer.exe','prodblock.exe','zanshin.exe','taskmgr.exe','powershell.exe','pwsh.exe','conhost.exe','windowsterminal.exe','sihost.exe','startmenuexperiencehost.exe','shellexperiencehost.exe','searchhost.exe','textinputhost.exe','lockapp.exe','dwm.exe','winlogon.exe','csrss.exe','services.exe','lsass.exe','smss.exe','system','registry') + $exempt
       $items = Get-Process | Where-Object { $_.MainWindowHandle -ne 0 -and $_.Id -ne $PID } | ForEach-Object {
         try {
           $created = [long]$_.StartTime.ToFileTimeUtc()
@@ -141,16 +157,26 @@ const LIST_SCRIPT: &str = r#"
       ConvertTo-Json -InputObject @($items) -Compress
     "#;
 
-pub fn scan_script(allowed_apps: &[String]) -> String {
+pub fn scan_script_with_exemptions(allowed_apps: &[String], exempt_browsers: bool) -> String {
+    let exempt_json = if exempt_browsers {
+        serde_json::to_string(BROWSER_CARRIER_EXEMPTIONS).unwrap_or_else(|_| "[]".to_string())
+    } else {
+        "[]".to_string()
+    };
     format!(
-        "$AllowedJson = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{}')); {}",
+        "$AllowedJson = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{}')); $ExemptJson = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{}')); {}",
         encoded_allowed_apps(allowed_apps),
+        base64_encode(exempt_json.as_bytes()),
         LIST_SCRIPT
     )
 }
 
-pub fn policy_fits_enforcement_transport(allowed_apps: &[String]) -> bool {
-    scan_script(allowed_apps).len() <= MAX_ENFORCEMENT_SCRIPT_LENGTH
+pub fn policy_fits_enforcement_transport_with_exemptions(
+    allowed_apps: &[String],
+    exempt_browsers: bool,
+) -> bool {
+    scan_script_with_exemptions(allowed_apps, exempt_browsers).len()
+        <= MAX_ENFORCEMENT_SCRIPT_LENGTH
 }
 
 // Every close/kill helper re-validates the persisted session before acting so
@@ -262,6 +288,7 @@ pub(crate) fn wait_with_output_timeout(
 #[cfg(windows)]
 pub fn enforce_allowed_apps(
     allowed_apps: &[String],
+    exempt_browsers: bool,
     pending: &mut HashMap<(u32, i64), Instant>,
     runner: &mut dyn PowerShellRunner,
 ) -> Result<EnforcementOutcome, String> {
@@ -275,7 +302,7 @@ pub fn enforce_allowed_apps(
         _name: String,
     }
 
-    let script = scan_script(allowed_apps);
+    let script = scan_script_with_exemptions(allowed_apps, exempt_browsers);
     let output = match runner.run(&script) {
         Ok(output) => output,
         Err(RunnerError::SessionInactive) => return Ok(EnforcementOutcome::SessionInactive),
@@ -345,6 +372,7 @@ pub fn enforce_allowed_apps(
 #[cfg(not(windows))]
 pub fn enforce_allowed_apps(
     _allowed_apps: &[String],
+    _exempt_browsers: bool,
     _pending: &mut HashMap<(u32, i64), Instant>,
     _runner: &mut dyn PowerShellRunner,
 ) -> Result<EnforcementOutcome, String> {
@@ -354,8 +382,8 @@ pub fn enforce_allowed_apps(
 #[cfg(test)]
 mod tests {
     use super::{
-        policy_fits_enforcement_transport, read_active_session, write_active_session,
-        ActiveSession, ReadActiveSessionError,
+        policy_fits_enforcement_transport_with_exemptions, read_active_session,
+        scan_script_with_exemptions, write_active_session, ActiveSession, ReadActiveSessionError,
     };
     use crate::activity::Activity;
     use std::{
@@ -414,9 +442,77 @@ mod tests {
     #[test]
     fn rejects_policies_too_large_for_the_command_line() {
         let small = vec!["zed.exe".to_string()];
-        assert!(policy_fits_enforcement_transport(&small));
+        assert!(policy_fits_enforcement_transport_with_exemptions(
+            &small, false
+        ));
+        assert!(policy_fits_enforcement_transport_with_exemptions(
+            &small, true
+        ));
 
         let oversized = vec!["a".repeat(40_000)];
-        assert!(!policy_fits_enforcement_transport(&oversized));
+        assert!(!policy_fits_enforcement_transport_with_exemptions(
+            &oversized, false
+        ));
+    }
+
+    #[test]
+    fn browser_exemption_only_applies_when_requested() {
+        let allowed = vec!["zed.exe".to_string()];
+
+        let without = scan_script_with_exemptions(&allowed, false);
+        let decoded_without = base64_decode_for_test(&without);
+        assert!(!decoded_without.contains("chrome.exe"));
+
+        let with = scan_script_with_exemptions(&allowed, true);
+        let decoded_with = base64_decode_for_test(&with);
+        assert!(decoded_with.contains("chrome.exe"));
+        assert!(decoded_with.contains("msedge.exe"));
+        assert!(decoded_with.contains("firefox.exe"));
+    }
+
+    fn base64_decode_for_test(script: &str) -> String {
+        // The exempt list travels base64-encoded like the allowlist; decode
+        // every base64-looking token and search the joined plaintext.
+        fn decode(token: &str) -> Option<Vec<u8>> {
+            let mut table = [255u8; 256];
+            for (i, c) in b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+                .iter()
+                .enumerate()
+            {
+                table[*c as usize] = i as u8;
+            }
+            let mut out = Vec::new();
+            let bytes: Vec<u8> = token.bytes().collect();
+            let padding = bytes.iter().rev().take_while(|b| **b == b'=').count();
+            for chunk in bytes.chunks(4) {
+                if chunk.len() < 4 {
+                    return None;
+                }
+                let val = |b: u8| if b == b'=' { 0 } else { table[b as usize] } as u32;
+                let n = (val(chunk[0]) << 18)
+                    | (val(chunk[1]) << 12)
+                    | (val(chunk[2]) << 6)
+                    | val(chunk[3]);
+                out.push((n >> 16) as u8);
+                out.push((n >> 8) as u8);
+                out.push(n as u8);
+            }
+            for _ in 0..padding {
+                out.pop();
+            }
+            Some(out)
+        }
+        let mut plain = String::new();
+        for token in
+            script.split(|c: char| !c.is_ascii_alphanumeric() && c != '+' && c != '/' && c != '=')
+        {
+            if token.len() < 8 {
+                continue;
+            }
+            if let Some(bytes) = decode(token) {
+                plain.push_str(&String::from_utf8_lossy(&bytes));
+            }
+        }
+        plain
     }
 }

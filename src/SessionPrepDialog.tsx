@@ -103,6 +103,9 @@ export default function SessionPrepDialog({
         <p className="note">
           Website blocking requires the Zanshin Focus Guard extension to be installed and connected
           in Chrome or Edge. Allowed domains include their subdomains.
+          {activity.allowed_websites.length > 0 &&
+            enforcementSupported &&
+            " Your browser stays open during the session; only the sites above will load."}
         </p>
       </div>
 

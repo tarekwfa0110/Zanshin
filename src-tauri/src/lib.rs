@@ -333,7 +333,10 @@ fn start_session(
         activity::canonicalize_allowed_websites(&stored_activity.allowed_websites);
 
     #[cfg(windows)]
-    if !session::policy_fits_enforcement_transport(&stored_activity.allowed_apps) {
+    if !session::policy_fits_enforcement_transport_with_exemptions(
+        &stored_activity.allowed_apps,
+        !stored_activity.allowed_websites.is_empty(),
+    ) {
         return Err("Allowed apps list is too large to enforce on Windows.".to_string());
     }
 
@@ -588,6 +591,11 @@ fn start_session_monitor(app: AppHandle) {
             };
             let outcome = enforce_allowed_apps(
                 &active.activity.allowed_apps,
+                // Browsers carry the website session: keep them open when
+                // the activity allows websites and let Focus Guard
+                // restrict destinations inside them.
+                !activity::canonicalize_allowed_websites(&active.activity.allowed_websites)
+                    .is_empty(),
                 &mut pending_processes,
                 &mut runner,
             );
