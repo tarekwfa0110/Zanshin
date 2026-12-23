@@ -108,6 +108,10 @@ main { animation: rise .6s var(--ease) both; }
   max-width: 1020px; margin: 18px auto 0; padding: 0 28px;
   display: flex; flex-direction: column; gap: 8px;
 }
+.reopen-banner { display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
+.reopen-banner > div:first-child { min-width: 0; }
+.reopen-banner span { display: block; overflow-wrap: anywhere; }
+.reopen-actions { display: flex; align-items: center; gap: 12px; }
 .loading { margin: 8px 0; text-align: center; font: 400 15px/1.8 var(--serif); color: var(--muted); }
 
 /* ---------- Today ---------- */
@@ -261,6 +265,8 @@ main { animation: rise .6s var(--ease) both; }
 .panel .block .note { margin: 10px 0 0; font: 400 12px/1.75 var(--sans); color: var(--muted); }
 .chips { display: flex; flex-wrap: wrap; gap: 6px; }
 .chip { padding: 4px 11px 5px; border: 1px solid var(--line); border-radius: 2px; background: rgba(255, 253, 247, .5); font: 400 12.5px var(--sans); color: #4a4438; }
+button.chip-button { cursor: pointer; }
+button.chip-button:hover { border-color: var(--vermilion); color: var(--vermilion); }
 .panel-alert { margin-top: 16px; }
 .actions { display: flex; justify-content: flex-end; align-items: center; flex-wrap: wrap; gap: 14px 22px; margin-top: 24px; }
 .actions .actions-start { margin-right: auto; }

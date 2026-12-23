@@ -1,3 +1,4 @@
+import { openUrl } from "@tauri-apps/plugin-opener";
 import type { RefObject } from "react";
 import type { Activity } from "./Activity";
 import Dialog from "./Dialog";
@@ -76,7 +77,7 @@ export default function SessionPrepDialog({
         </div>
         <p className="note">
           {enforcementSupported
-            ? "Apps outside this list will be closed while the session runs. Save your work before starting."
+            ? "Apps outside this list will be closed while the session runs and offered for reopening afterwards. Save your work before starting."
             : "This session will only run a timer; app blocking isn't available on this platform."}
         </p>
       </div>
@@ -92,9 +93,17 @@ export default function SessionPrepDialog({
         <div className="chips">
           {activity.allowed_websites.length > 0 ? (
             activity.allowed_websites.map((website) => (
-              <span key={website} className="chip">
-                {website}
-              </span>
+              <button
+                key={website}
+                type="button"
+                className="chip chip-button"
+                title={`Open ${website} in your browser`}
+                onClick={() => {
+                  void openUrl(`https://${website}`).catch(() => {});
+                }}
+              >
+                {website} ↗
+              </button>
             ))
           ) : (
             <span className="chip">None</span>
@@ -103,6 +112,9 @@ export default function SessionPrepDialog({
         <p className="note">
           Website blocking requires the Zanshin Focus Guard extension to be installed and connected
           in Chrome or Edge. Allowed domains include their subdomains.
+          {activity.allowed_websites.length > 0 &&
+            enforcementSupported &&
+            " Official, validly signed Chrome and Edge stay open during the session when they have allowed websites; destinations are restricted only when Focus Guard is installed and connected in the profile you use."}
         </p>
       </div>
 

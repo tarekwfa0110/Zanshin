@@ -31,11 +31,16 @@ npm run dev         # frontend only in the browser
 ```sh
 npm run build                                      # frontend type-check and production build
 npm run tauri build -- --no-bundle                 # compile the desktop app without an installer
-cargo build --release --manifest-path src-tauri/Cargo.toml --bin zanshin-native-host
-npm run tauri build                                # create the configured Windows installer(s)
+npm run tauri build                                # build the app, native host, and Windows installers
 ```
 
-The native messaging host is a separate executable and must be built and installed alongside the desktop app for browser enforcement.
+`npm run tauri build` produces both an NSIS setup executable (`bundle/nsis/Zanshin_<version>_x64-setup.exe`) and an MSI (`bundle/msi/Zanshin_<version>_x64_en-US.msi`) under `src-tauri/target/release/`. The installers include `Zanshin.exe`, `zanshin-native-host.exe`, the browser extension files under `extension/`, and host registration scripts under `scripts/`.
+
+For development you can also build only the native host:
+
+```sh
+npm run build:native-host
+```
 
 ## Tests and checks
 
@@ -53,23 +58,34 @@ Pull requests and pushes to `main` run these checks plus a Windows Tauri applica
 
 ## Browser website enforcement (Windows)
 
-Website enforcement uses the **Zanshin Focus Guard** Manifest V3 extension and a small native messaging host. The extension uses Chromium's Declarative Net Request API; it does not read page contents or browsing history. Chrome and Microsoft Edge are supported.
+Website enforcement uses the **Zanshin Focus Guard** Manifest V3 extension and a small native messaging host. The extension uses Chromium's Declarative Net Request API; it does not read page contents or browsing history. Chrome and Microsoft Edge are supported. When an activity has allowed websites, Zanshin exempts only validly signed Google Chrome and Microsoft Edge executables from app closing; lookalike executables remain subject to the allowed-app list. The exemption does not prove that website rules are active: Focus Guard must still be installed, connected, and applied to the browser profile in use.
 
-1. Build the native host:
+### From an installed build
+
+The NSIS installer places everything under `%LOCALAPPDATA%\Zanshin` (the MSI installs under `Program Files\Zanshin` by default):
+
+1. In Chrome, open `chrome://extensions` (or `edge://extensions`), enable Developer mode, and choose **Load unpacked**. Select the installed `extension` folder (for example `%LOCALAPPDATA%\Zanshin\extension`). Copy the extension ID shown by the browser.
+2. Register the bundled host for the browser(s) you use:
 
    ```powershell
-   cargo build --release --manifest-path src-tauri/Cargo.toml --bin zanshin-native-host
+   & "$env:LOCALAPPDATA\Zanshin\scripts\install-native-host.ps1" -ExtensionId "your-32-character-extension-id"
    ```
 
-2. In Chrome, open `chrome://extensions` (or `edge://extensions`), enable Developer mode, and choose **Load unpacked**. Select this repository's `extension` folder. Copy the extension ID shown by the browser.
-3. Register the host for the browser(s) you use. For example:
+   If you use both browsers, pass both IDs: `-ExtensionId @("chrome-id", "edge-id")`. The script locates the installed `zanshin-native-host.exe` automatically. For an MSI install, run the script from `C:\Program Files\Zanshin\scripts`.
+
+3. Restart the browser. The extension popup should show **Connected · no active session** when Zanshin is not running a focus session.
+
+### From a development checkout
+
+1. Build the native host with `npm run build:native-host`.
+2. Load the repository's `extension` folder as an unpacked extension and copy the extension ID.
+3. Register the host with an explicit executable path:
 
    ```powershell
    .\scripts\install-native-host.ps1 -ExtensionId "your-32-character-extension-id" -HostExecutablePath ".\src-tauri\target\release\zanshin-native-host.exe"
    ```
 
-   If you use both browsers, pass both IDs: `-ExtensionId @("chrome-id", "edge-id")`.
-4. Restart the browser. The extension popup should show **Connected · no active session** when Zanshin is not running a focus session.
+4. Restart the browser.
 
 The installer writes a per-user native messaging registration under HKCU for Chrome and Edge. It does not require administrator privileges. To remove the registration, run `scripts/uninstall-native-host.ps1`.
 

@@ -8,6 +8,26 @@ pub fn canonicalize_allowed_websites(entries: &[String]) -> Vec<String> {
 struct ActivityStorageLock(Mutex<()>);
 struct FocusSessionLock(Mutex<()>);
 struct EnforcementHealthState(Mutex<EnforcementHealth>);
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+struct ClosedAppsSnapshot {
+    batch_id: u64,
+    apps: Vec<ClosedApp>,
+}
+
+#[derive(Clone, serde::Serialize)]
+struct ReopenOutcome {
+    batch_id: u64,
+    apps: Vec<ClosedApp>,
+    launched: usize,
+    failed: Vec<ClosedApp>,
+}
+
+#[derive(Clone, Default, serde::Serialize)]
+struct PendingClosure {
+    name: String,
+    expires_at: u64,
+}
+struct PendingClosuresState(Mutex<Vec<PendingClosure>>);
 
 #[derive(Clone, Default, serde::Serialize)]
 struct EnforcementHealth {
@@ -19,12 +39,10 @@ struct EnforcementHealth {
 use fs2::FileExt;
 use session::{
     enforce_allowed_apps, new_session_id, read_active_session, unix_now, write_active_session,
-    ActiveSession, EnforcementOutcome, PowerShellRunner, ReadActiveSessionError, RunnerError,
+    ActiveSession, ClosedApp, EnforcementOutcome, PowerShellRunner, ReadActiveSessionError,
+    RunnerError,
 };
-use std::{
-    collections::HashMap,
-    time::{Duration, Instant},
-};
+use std::{collections::HashMap, time::Duration};
 use std::{
     fs::{self, File, OpenOptions},
     io::Write,
@@ -33,7 +51,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
         Mutex,
     },
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 use tauri::{AppHandle, Manager, State};
 
@@ -333,7 +351,10 @@ fn start_session(
         activity::canonicalize_allowed_websites(&stored_activity.allowed_websites);
 
     #[cfg(windows)]
-    if !session::policy_fits_enforcement_transport(&stored_activity.allowed_apps) {
+    if !session::policy_fits_enforcement_transport_with_exemptions(
+        &stored_activity.allowed_apps,
+        !stored_activity.allowed_websites.is_empty(),
+    ) {
         return Err("Allowed apps list is too large to enforce on Windows.".to_string());
     }
 
@@ -463,12 +484,371 @@ impl PowerShellRunner for SessionEnforcementRunner<'_> {
     }
 }
 
+/// Runs read-only identity checks with no session guard, for reconciling
+/// pending closures after the session has already ended.
+struct ReadOnlyIdentityRunner<'a> {
+    app: &'a AppHandle,
+}
+
+impl PowerShellRunner for ReadOnlyIdentityRunner<'_> {
+    fn run(&mut self, script: &str) -> Result<std::process::Output, RunnerError> {
+        #[cfg(windows)]
+        {
+            use std::{
+                os::windows::process::CommandExt,
+                process::{Command, Stdio},
+            };
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let mut command = Command::new("powershell.exe");
+            command
+                .args(["-NoProfile", "-NonInteractive", "-Command", script])
+                .creation_flags(CREATE_NO_WINDOW)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null());
+            let child = command.spawn().map_err(|error| {
+                RunnerError::Failed(format!("PowerShell is unavailable: {error}"))
+            })?;
+            let _ = self.app;
+            session::wait_with_output_timeout(child, session::ENFORCEMENT_TIMEOUT)
+                .ok_or_else(|| RunnerError::Failed("PowerShell check timed out.".to_string()))
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (script, self.app);
+            Err(RunnerError::SessionInactive)
+        }
+    }
+}
+
+fn reconcile_pending_exits(
+    app: &AppHandle,
+    pending: &mut session::PendingProcesses,
+    closed: &mut Vec<ClosedApp>,
+) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let identities: Vec<(u32, i64)> = pending.keys().copied().collect();
+        let mut runner = ReadOnlyIdentityRunner { app };
+        session::confirm_pending_exits(pending, closed, &identities, false, &mut runner)
+            .map(|_| ())
+            .map_err(|error| match error {
+                RunnerError::SessionInactive => "Process exit checks are unavailable.".to_string(),
+                RunnerError::Failed(message) => message,
+            })
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (app, pending, closed);
+        Ok(())
+    }
+}
+
+/// Confirm exits for everything still pending at a session teardown, then
+/// move the unresolved identities into the read-only retry backlog. The
+/// backlog only performs identity checks (no close or kill), so an app
+/// that exits after the session ended still reaches the recovery list.
+fn teardown_pending(
+    app: &AppHandle,
+    pending: &mut session::PendingProcesses,
+    closed: &mut Vec<ClosedApp>,
+    backlog: &mut session::PendingProcesses,
+) -> Option<String> {
+    let mut errors: Vec<String> = Vec::new();
+    if let Err(error) = reconcile_pending_exits(app, pending, closed) {
+        errors.push(format!("Could not confirm closed apps: {error}"));
+    }
+    backlog.extend(pending.drain());
+    match publish_closed_apps(app, closed) {
+        // Only clear the buffer once the records are durably written; on
+        // failure the next pass retries the same entries.
+        Ok(()) => closed.clear(),
+        Err(error) => errors.push(format!("Could not save closed apps: {error}")),
+    }
+    if errors.is_empty() {
+        None
+    } else {
+        Some(errors.join("; "))
+    }
+}
+
+/// Retry the teardown backlog with read-only identity checks and publish
+/// whatever is now confirmed gone.
+fn retry_recovery_backlog(
+    app: &AppHandle,
+    backlog: &mut session::PendingProcesses,
+    closed: &mut Vec<ClosedApp>,
+) -> Option<String> {
+    let mut errors: Vec<String> = Vec::new();
+    if let Err(error) = reconcile_pending_exits(app, backlog, closed) {
+        errors.push(format!("Could not confirm closed apps: {error}"));
+    }
+    match publish_closed_apps(app, closed) {
+        Ok(()) => closed.clear(),
+        Err(error) => errors.push(format!("Could not save closed apps: {error}")),
+    }
+    if errors.is_empty() {
+        None
+    } else {
+        Some(errors.join("; "))
+    }
+}
+
+fn closed_apps_file(app: &AppHandle) -> Result<PathBuf, String> {
+    Ok(app_data_dir(app)?.join("closed_apps.json"))
+}
+
+/// Cross-process lock for the recovery list. Every read or mutation takes
+/// it, so two desktop instances sharing the app-data directory cannot
+/// overwrite or resurrect each other's batches.
+fn acquire_recovery_lock(app: &AppHandle) -> Result<File, String> {
+    let path = app_data_dir(app)?.join("closed_apps.lock");
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&path)
+        .map_err(|error| format!("Failed to open closed-app lock: {error}"))?;
+    file.lock_exclusive()
+        .map_err(|error| format!("Failed to lock the closed-app list: {error}"))?;
+    Ok(file)
+}
+
+fn read_closed_apps(app: &AppHandle) -> Result<ClosedAppsSnapshot, String> {
+    let path = closed_apps_file(app)?;
+    match fs::read_to_string(&path) {
+        Ok(contents) => serde_json::from_str::<ClosedAppsSnapshot>(&contents)
+            .map_err(|error| format!("closed_apps.json contains invalid data: {error}")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Ok(ClosedAppsSnapshot::default())
+        }
+        Err(error) => Err(format!("Failed to read closed_apps.json: {error}")),
+    }
+}
+
+fn persist_closed_apps(app: &AppHandle, data: &ClosedAppsSnapshot) -> Result<(), String> {
+    let path = closed_apps_file(app)?;
+    // Always write, even when empty: the file carries the monotonic batch
+    // id, which must never reset to an earlier value after a dismissal.
+    let bytes = serde_json::to_vec(data)
+        .map_err(|error| format!("Failed to serialize closed-app list: {error}"))?;
+    write_atomically(&path, &bytes)
+}
+
+/// Merge newly confirmed closures into the on-disk recovery list and
+/// persist it. The disk copy is authoritative and re-read under the
+/// cross-process lock, so a publish never discards entries another
+/// instance wrote. The list survives an app restart until the UI
+/// explicitly reopens or dismisses it.
+fn publish_closed_apps(app: &AppHandle, closed: &[ClosedApp]) -> Result<(), String> {
+    if closed.is_empty() {
+        return Ok(());
+    }
+    let _recovery_lock = acquire_recovery_lock(app)?;
+    let mut data = read_closed_apps(app)?;
+    let before = data.apps.len();
+    for entry in closed {
+        session::record_closed_app(&mut data.apps, entry.clone());
+    }
+    if data.apps.len() == before {
+        return Ok(());
+    }
+    data.batch_id += 1;
+    persist_closed_apps(app, &data)
+}
+
+fn publish_pending_closures(app: &AppHandle, pending: &session::PendingProcesses) {
+    let now = unix_now();
+    let mut closures: Vec<PendingClosure> = pending
+        .values()
+        .filter_map(|close| {
+            let remaining =
+                session::CLOSE_GRACE_SECS.saturating_sub(close.requested_at.elapsed().as_secs());
+            if remaining > session::CLOSE_WARNING_SECS {
+                None
+            } else {
+                Some(PendingClosure {
+                    name: close.name.clone(),
+                    expires_at: now + remaining,
+                })
+            }
+        })
+        .collect();
+    closures.sort_by_key(|close| close.expires_at);
+    if let Ok(mut state) = app.state::<PendingClosuresState>().0.lock() {
+        *state = closures;
+    }
+}
+
+#[tauri::command]
+fn get_pending_closures(
+    state: State<'_, PendingClosuresState>,
+) -> Result<Vec<PendingClosure>, String> {
+    state
+        .0
+        .lock()
+        .map(|pending| pending.clone())
+        .map_err(|_| "Pending-closure list is unavailable.".to_string())
+}
+
+#[tauri::command]
+fn get_closed_apps(app: AppHandle) -> Result<ClosedAppsSnapshot, String> {
+    let _recovery_lock = acquire_recovery_lock(&app)?;
+    read_closed_apps(&app)
+}
+
+#[tauri::command]
+fn dismiss_closed_apps(app: AppHandle, batch_id: u64) -> Result<(), String> {
+    let _recovery_lock = acquire_recovery_lock(&app)?;
+    let mut data = read_closed_apps(&app)?;
+    if data.batch_id != batch_id {
+        return Err("The closed-app list changed; review the updated list.".to_string());
+    }
+    data.apps.clear();
+    data.batch_id += 1;
+    persist_closed_apps(&app, &data)?;
+    Ok(())
+}
+
+#[tauri::command]
+fn reopen_closed_apps(app: AppHandle, batch_id: u64) -> Result<ReopenOutcome, String> {
+    // Hold the session, store, and recovery locks for the whole operation.
+    // A concurrent Start (in this or another instance) cannot commit a
+    // successor session between the check and the launches, and no other
+    // process can mutate the recovery list meanwhile.
+    let session_lock = app.state::<FocusSessionLock>();
+    let _session_guard = session_lock
+        .0
+        .lock()
+        .map_err(|_| "Session state is unavailable.".to_string())?;
+    let _store_lock = acquire_store_lock(&app)?;
+    let _recovery_lock = acquire_recovery_lock(&app)?;
+
+    let path = active_session_file(&app)?;
+    match read_active_session(&path) {
+        Ok(Some(active)) if active.ends_at > unix_now() => {
+            return Err(
+                "A focus session is active; end it before reopening closed apps.".to_string(),
+            );
+        }
+        Ok(_) => {}
+        Err(ReadActiveSessionError::Invalid(error)) => {
+            eprintln!("Ignoring invalid active session file: {error}");
+        }
+        // Fail closed: an unreadable session file must never grant launch
+        // authority to recovery.
+        Err(ReadActiveSessionError::Io(error)) => {
+            return Err(format!(
+                "Could not verify the focus session before reopening apps: {error}"
+            ));
+        }
+    }
+
+    let mut data = read_closed_apps(&app)?;
+    if data.batch_id != batch_id {
+        return Err("The closed-app list changed; review the updated list.".to_string());
+    }
+    let closed = std::mem::take(&mut data.apps);
+    data.batch_id += 1;
+    // Persist the removal before launching so a crash cannot offer the
+    // same app again (and launch it twice) from a stale batch.
+    persist_closed_apps(&app, &data)?;
+
+    let mut launched = 0;
+    let mut failed: Vec<ClosedApp> = Vec::new();
+    for entry in &closed {
+        let launched_ok = entry.path.as_deref().is_some_and(|path| {
+            let path_buf = PathBuf::from(path);
+            path_buf.is_absolute()
+                && path_buf
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+                && path_buf.is_file()
+                && std::process::Command::new(path_buf)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .is_ok()
+        });
+        if launched_ok {
+            launched += 1;
+        } else {
+            failed.push(entry.clone());
+        }
+    }
+
+    // Failures stay eligible for retry or dismissal. Advance the version
+    // again because the list changed after the removal above, so a
+    // snapshot another reader already holds cannot authorize acting on
+    // entries it never saw.
+    if !failed.is_empty() {
+        for entry in &failed {
+            session::record_closed_app(&mut data.apps, entry.clone());
+        }
+        data.batch_id += 1;
+        persist_closed_apps(&app, &data)?;
+    }
+
+    Ok(ReopenOutcome {
+        batch_id: data.batch_id,
+        apps: data.apps,
+        launched,
+        failed,
+    })
+}
+
+const RECOVERY_BACKLOG_RETRY: Duration = Duration::from_secs(10);
+const RECOVERY_BACKLOG_WINDOW: Duration = Duration::from_secs(300);
+
 fn start_session_monitor(app: AppHandle) {
     std::thread::spawn(move || {
-        let mut pending_processes: HashMap<(u32, i64), Instant> = HashMap::new();
+        let mut pending_processes: session::PendingProcesses = HashMap::new();
+        let mut closed_this_session: Vec<ClosedApp> = Vec::new();
+        // Identities whose exit could not be confirmed before their session
+        // ended. Retried with read-only identity checks only; the backlog
+        // never closes or kills anything.
+        let mut recovery_backlog: session::PendingProcesses = HashMap::new();
+        let mut backlog_until: Option<Instant> = None;
+        let mut last_backlog_retry: Option<Instant> = None;
         let mut last_session_id: Option<String> = None;
         loop {
             std::thread::sleep(Duration::from_secs(2));
+
+            if recovery_backlog.is_empty() {
+                backlog_until = None;
+            } else {
+                match backlog_until {
+                    None => {
+                        backlog_until = Some(Instant::now() + RECOVERY_BACKLOG_WINDOW);
+                    }
+                    Some(until) if Instant::now() >= until => {
+                        // These instances stayed alive well past the
+                        // session; stop probing them in the background.
+                        recovery_backlog.clear();
+                        backlog_until = None;
+                    }
+                    Some(_) => {}
+                }
+            }
+
+            let backlog_due = !recovery_backlog.is_empty()
+                && match last_backlog_retry {
+                    Some(last) => last.elapsed() >= RECOVERY_BACKLOG_RETRY,
+                    None => true,
+                };
+            if backlog_due {
+                last_backlog_retry = Some(Instant::now());
+                if let Some(error) =
+                    retry_recovery_backlog(&app, &mut recovery_backlog, &mut closed_this_session)
+                {
+                    eprintln!("Closed-app recovery backlog: {error}");
+                }
+            }
 
             // Only hold the session lock while reading or updating the persisted
             // session; enforcement shells out to PowerShell and can take seconds.
@@ -516,38 +896,76 @@ fn start_session_monitor(app: AppHandle) {
                 match read_active_session(&path) {
                     Ok(Some(active)) => {
                         if active.ends_at <= unix_now() {
-                            pending_processes.clear();
+                            let expired_session_id = active.session_id.clone();
+                            let teardown_error = teardown_pending(
+                                &app,
+                                &mut pending_processes,
+                                &mut closed_this_session,
+                                &mut recovery_backlog,
+                            );
+                            publish_pending_closures(&app, &HashMap::new());
                             last_session_id = None;
-                            if let Err(error) = write_active_session(&path, None) {
-                                set_enforcement_health(
+                            let write_error = write_active_session(&path, None).err();
+                            let error = match (write_error, teardown_error) {
+                                (Some(write), Some(teardown)) => {
+                                    Some(format!("{write}; {teardown}"))
+                                }
+                                (Some(write), None) => Some(write),
+                                (None, Some(teardown)) => Some(teardown),
+                                (None, None) => None,
+                            };
+                            match error {
+                                Some(error) => set_enforcement_health(
                                     &app,
                                     EnforcementHealth {
-                                        session_id: Some(active.session_id),
+                                        session_id: Some(expired_session_id),
                                         healthy: false,
                                         error: Some(error),
                                     },
-                                );
-                            } else {
-                                set_enforcement_health(&app, EnforcementHealth::default());
+                                ),
+                                None => set_enforcement_health(&app, EnforcementHealth::default()),
                             }
                             continue;
                         }
                         active
                     }
                     Ok(None) => {
-                        pending_processes.clear();
+                        let teardown_error = teardown_pending(
+                            &app,
+                            &mut pending_processes,
+                            &mut closed_this_session,
+                            &mut recovery_backlog,
+                        );
+                        publish_pending_closures(&app, &HashMap::new());
                         last_session_id = None;
-                        set_enforcement_health(&app, EnforcementHealth::default());
+                        set_enforcement_health(
+                            &app,
+                            EnforcementHealth {
+                                session_id: None,
+                                healthy: false,
+                                error: teardown_error,
+                            },
+                        );
                         continue;
                     }
                     Err(error) => {
-                        pending_processes.clear();
+                        let teardown_error = teardown_pending(
+                            &app,
+                            &mut pending_processes,
+                            &mut closed_this_session,
+                            &mut recovery_backlog,
+                        );
+                        publish_pending_closures(&app, &HashMap::new());
+                        let message = match teardown_error {
+                            Some(teardown) => format!("{error}; {teardown}"),
+                            None => error.to_string(),
+                        };
                         set_enforcement_health(
                             &app,
                             EnforcementHealth {
                                 session_id: last_session_id.clone(),
                                 healthy: false,
-                                error: Some(error.to_string()),
+                                error: Some(message),
                             },
                         );
                         continue;
@@ -556,14 +974,20 @@ fn start_session_monitor(app: AppHandle) {
             };
 
             if last_session_id.as_deref() != Some(active.session_id.as_str()) {
-                pending_processes.clear();
+                let teardown_error = teardown_pending(
+                    &app,
+                    &mut pending_processes,
+                    &mut closed_this_session,
+                    &mut recovery_backlog,
+                );
+                publish_pending_closures(&app, &HashMap::new());
                 last_session_id = Some(active.session_id.clone());
                 set_enforcement_health(
                     &app,
                     EnforcementHealth {
                         session_id: Some(active.session_id.clone()),
                         healthy: false,
-                        error: None,
+                        error: teardown_error,
                     },
                 );
             }
@@ -586,16 +1010,34 @@ fn start_session_monitor(app: AppHandle) {
                 app: &app,
                 session_id: &active.session_id,
             };
+            let mut on_pending_change = |pending: &session::PendingProcesses| {
+                publish_pending_closures(&app, pending);
+            };
             let outcome = enforce_allowed_apps(
                 &active.activity.allowed_apps,
+                // Browsers carry the website session: keep them open when
+                // the activity allows websites and let Focus Guard
+                // restrict destinations inside them.
+                !activity::canonicalize_allowed_websites(&active.activity.allowed_websites)
+                    .is_empty(),
                 &mut pending_processes,
+                &mut closed_this_session,
+                &mut on_pending_change,
                 &mut runner,
             );
+            // Publish confirmed closures after every pass so a restart
+            // cannot lose them while the session is still running. Keep
+            // the buffer on write failure so the next pass retries it.
+            let publish_result = publish_closed_apps(&app, &closed_this_session);
+            if publish_result.is_ok() {
+                closed_this_session.clear();
+            }
+            let session_id = active.session_id;
             match outcome {
                 Ok(EnforcementOutcome::Completed) => set_enforcement_health(
                     &app,
                     EnforcementHealth {
-                        session_id: Some(active.session_id),
+                        session_id: Some(session_id.clone()),
                         healthy: true,
                         error: None,
                     },
@@ -604,11 +1046,21 @@ fn start_session_monitor(app: AppHandle) {
                 Err(error) => set_enforcement_health(
                     &app,
                     EnforcementHealth {
-                        session_id: Some(active.session_id),
+                        session_id: Some(session_id.clone()),
                         healthy: false,
                         error: Some(error),
                     },
                 ),
+            }
+            if let Err(error) = publish_result {
+                set_enforcement_health(
+                    &app,
+                    EnforcementHealth {
+                        session_id: Some(session_id),
+                        healthy: false,
+                        error: Some(format!("Could not save closed apps: {error}")),
+                    },
+                );
             }
         }
     });
@@ -622,6 +1074,7 @@ pub fn run() {
         .manage(EnforcementHealthState(Mutex::new(
             EnforcementHealth::default(),
         )))
+        .manage(PendingClosuresState(Mutex::new(Vec::new())))
         .setup(|app| {
             start_session_monitor(app.handle().clone());
             Ok(())
@@ -636,7 +1089,11 @@ pub fn run() {
             start_session,
             end_session,
             enforcement_supported,
-            get_enforcement_health
+            get_enforcement_health,
+            get_pending_closures,
+            get_closed_apps,
+            dismiss_closed_apps,
+            reopen_closed_apps
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

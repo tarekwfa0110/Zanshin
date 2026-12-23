@@ -7,6 +7,24 @@ export type Activity = {
     allowed_websites: string[];
 };
 
+export type ClosedApp = {
+    name: string;
+    path: string | null;
+    title: string | null;
+};
+
+export type ClosedAppsBatch = {
+    batch_id: number;
+    apps: ClosedApp[];
+};
+
+export type ReopenOutcome = {
+    batch_id: number;
+    apps: ClosedApp[];
+    launched: number;
+    failed: ClosedApp[];
+};
+
 export type ActiveSession = {
     session_id: string;
     activity: Activity;

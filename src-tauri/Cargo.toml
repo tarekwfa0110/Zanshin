@@ -1,8 +1,8 @@
 [package]
 name = "prodblock"
 version = "0.1.0"
-description = "A Tauri App"
-authors = ["you"]
+description = "Zanshin focus sessions with app and website blocking"
+authors = ["Zanshin"]
 edition = "2021"
 default-run = "prodblock"
 

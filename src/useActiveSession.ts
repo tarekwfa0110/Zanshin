@@ -1,11 +1,22 @@
 import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useRef, useState } from "react";
-import type { ActiveSession, Activity } from "./Activity";
+import type {
+  ActiveSession,
+  Activity,
+  ClosedApp,
+  ClosedAppsBatch,
+  ReopenOutcome,
+} from "./Activity";
 
 type EnforcementHealth = {
   session_id: string | null;
   healthy: boolean;
   error: string | null;
+};
+
+export type PendingClosure = {
+  name: string;
+  expires_at: number;
 };
 
 export function useActiveSession() {
@@ -15,6 +26,8 @@ export function useActiveSession() {
   const [enforcementHealth, setEnforcementHealth] = useState<EnforcementHealth | null>(null);
   const [clock, setClock] = useState(() => Date.now());
   const [sessionError, setSessionError] = useState<string | null>(null);
+  const [closedApps, setClosedApps] = useState<ClosedApp[]>([]);
+  const [pendingClosures, setPendingClosures] = useState<PendingClosure[]>([]);
   const [isStarting, setIsStarting] = useState(false);
   const sessionRevisionRef = useRef(0);
 
@@ -46,6 +59,13 @@ export function useActiveSession() {
         })
         .catch(() => {
           if (!cancelled) setEnforcementHealth(null);
+        });
+      invoke<PendingClosure[]>("get_pending_closures")
+        .then((pending) => {
+          if (!cancelled) setPendingClosures(pending);
+        })
+        .catch(() => {
+          if (!cancelled) setPendingClosures([]);
         });
     };
     loadHealth();
@@ -160,6 +180,51 @@ export function useActiveSession() {
     }
   };
 
+  // While no session is active, poll the retained recovery list: the
+  // monitor may publish it after the UI noticed the session ended, and
+  // the backend keeps it until the user acts on this exact batch.
+  const [closedBatchId, setClosedBatchId] = useState(0);
+  const applyClosedBatch = (batch: ClosedAppsBatch) => {
+    setClosedBatchId(batch.batch_id);
+    setClosedApps(batch.apps);
+  };
+  const fetchClosedApps = () =>
+    invoke<ClosedAppsBatch>("get_closed_apps")
+      .then(applyClosedBatch)
+      .catch(() => {});
+
+  useEffect(() => {
+    if (activeSession) return;
+    void fetchClosedApps();
+    const timer = window.setInterval(() => void fetchClosedApps(), 2000);
+    return () => window.clearInterval(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeSession]);
+
+  const reopenClosedApps = async () => {
+    try {
+      const outcome = await invoke<ReopenOutcome>("reopen_closed_apps", {
+        batchId: closedBatchId,
+      });
+      // Apply the backend's merged snapshot so the displayed list and the
+      // batch id always describe the same version, including any entries
+      // that failed to relaunch.
+      applyClosedBatch({ batch_id: outcome.batch_id, apps: outcome.apps });
+    } catch {
+      // The displayed batch changed underneath us; adopt the current one.
+      await fetchClosedApps();
+    }
+  };
+
+  const dismissClosedApps = async () => {
+    try {
+      await invoke("dismiss_closed_apps", { batchId: closedBatchId });
+    } catch {
+      // The displayed batch changed underneath us; adopt the current one.
+    }
+    await fetchClosedApps();
+  };
+
   const healthForActiveSession =
     activeSession && enforcementHealth?.session_id === activeSession.session_id
       ? enforcementHealth
@@ -178,6 +243,10 @@ export function useActiveSession() {
     remainingTime,
     sessionError,
     isStarting,
+    closedApps,
+    pendingClosures,
+    reopenClosedApps,
+    dismissClosedApps,
     startSession,
     endSession,
   };
