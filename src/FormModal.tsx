@@ -1,6 +1,26 @@
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { RefObject } from "react";
-import type { Activity } from "./Activity";
+import { invoke } from "@tauri-apps/api/core";
+import type { Activity, AppCandidate, WebsiteCandidate } from "./Activity";
+import CandidatePicker from "./CandidatePicker";
+import type { PickerCandidate } from "./CandidatePicker";
 import Dialog from "./Dialog";
+
+const APP_SOURCE_ORDER = ["running", "installed", "shortcut", "other"];
+const APP_SOURCE_LABELS: Record<string, string> = {
+  running: "Running apps",
+  installed: "Installed apps",
+  shortcut: "Start Menu shortcuts",
+  other: "Other",
+};
+
+const WEBSITE_SOURCE_ORDER = ["activity", "bookmark", "suggested", "other"];
+const WEBSITE_SOURCE_LABELS: Record<string, string> = {
+  activity: "Used in your activities",
+  bookmark: "Browser bookmarks",
+  suggested: "Suggested sites",
+  other: "Other",
+};
 
 function FormModal({
   onSubmit,
@@ -18,6 +38,96 @@ function FormModal({
   returnFocusRef?: RefObject<HTMLElement | null>;
 }) {
   const isEditing = Boolean(defaultValues);
+  const [allowedApps, setAllowedApps] = useState<string[]>(
+    () => defaultValues?.allowed_apps ?? [],
+  );
+  const [allowedWebsites, setAllowedWebsites] = useState<string[]>(
+    () => defaultValues?.allowed_websites ?? [],
+  );
+
+  const [appCandidates, setAppCandidates] = useState<AppCandidate[]>([]);
+  const [appLoading, setAppLoading] = useState(true);
+  const [appError, setAppError] = useState<string | null>(null);
+  const appRequest = useRef(0);
+
+  const [websiteCandidates, setWebsiteCandidates] = useState<WebsiteCandidate[]>([]);
+  const [websiteLoading, setWebsiteLoading] = useState(true);
+  const [websiteError, setWebsiteError] = useState<string | null>(null);
+  const [includeBookmarks, setIncludeBookmarks] = useState(false);
+  const websiteRequest = useRef(0);
+
+  const loadApps = () => {
+    const requestId = ++appRequest.current;
+    setAppLoading(true);
+    setAppError(null);
+    invoke<AppCandidate[]>("get_app_candidates")
+      .then((result) => {
+        if (appRequest.current === requestId) setAppCandidates(result);
+      })
+      .catch((loadError: unknown) => {
+        if (appRequest.current === requestId) setAppError(String(loadError));
+      })
+      .finally(() => {
+        if (appRequest.current === requestId) setAppLoading(false);
+      });
+  };
+
+  const loadWebsites = (bookmarks: boolean) => {
+    const requestId = ++websiteRequest.current;
+    setWebsiteLoading(true);
+    setWebsiteError(null);
+    invoke<WebsiteCandidate[]>("get_website_candidates", {
+      includeBookmarks: bookmarks,
+    })
+      .then((result) => {
+        if (websiteRequest.current === requestId) setWebsiteCandidates(result);
+      })
+      .catch((loadError: unknown) => {
+        if (websiteRequest.current === requestId) setWebsiteError(String(loadError));
+      })
+      .finally(() => {
+        if (websiteRequest.current === requestId) setWebsiteLoading(false);
+      });
+  };
+
+  useEffect(() => {
+    loadApps();
+    loadWebsites(false);
+    return () => {
+      appRequest.current += 1;
+      websiteRequest.current += 1;
+    };
+    // Initial load only; retries and the bookmark opt-in call the loaders
+    // directly so bookmarks are never read without an explicit opt-in.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const appPickerCandidates = useMemo<PickerCandidate[]>(
+    () =>
+      appCandidates.map((candidate) => ({
+        value: candidate.exe,
+        label: candidate.name,
+        detail: candidate.exe,
+        source: candidate.source,
+      })),
+    [appCandidates],
+  );
+
+  const websitePickerCandidates = useMemo<PickerCandidate[]>(
+    () =>
+      websiteCandidates.map((candidate) => ({
+        value: candidate.domain,
+        label: candidate.domain,
+        detail: candidate.title,
+        source: candidate.source,
+      })),
+    [websiteCandidates],
+  );
+
+  const handleBookmarksChange = (checked: boolean) => {
+    setIncludeBookmarks(checked);
+    loadWebsites(checked);
+  };
 
   const handleSubmit = async (event: React.FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -27,14 +137,8 @@ function FormModal({
       name: String(formData.get("name") ?? ""),
       typical_time: String(formData.get("typical_time") ?? ""),
       duration_minutes: Number(formData.get("duration_minutes") ?? 0),
-      allowed_apps: String(formData.get("allowed_apps") ?? "")
-        .split(",")
-        .map((value) => value.trim())
-        .filter(Boolean),
-      allowed_websites: String(formData.get("allowed_websites") ?? "")
-        .split(",")
-        .map((value) => value.trim())
-        .filter(Boolean),
+      allowed_apps: allowedApps,
+      allowed_websites: allowedWebsites,
     };
 
     await onSubmit(data);
@@ -92,7 +196,7 @@ function FormModal({
             />
           </label>
           <label className="field" htmlFor="duration_minutes">
-            <span>Duration · minutes</span>
+            <span>Duration — minutes</span>
             <input
               required
               min={1}
@@ -104,29 +208,64 @@ function FormModal({
             />
           </label>
         </div>
-        <label className="field" htmlFor="allowed_apps">
-          <span>Allowed applications</span>
-          <input
-            type="text"
-            name="allowed_apps"
-            id="allowed_apps"
-            defaultValue={defaultValues?.allowed_apps?.join(", ")}
-            placeholder="Zed, Firefox, Anki"
-          />
-        </label>
-        <label className="field" htmlFor="allowed_websites">
-          <span>Allowed websites</span>
-          <input
-            type="text"
-            name="allowed_websites"
-            id="allowed_websites"
-            defaultValue={defaultValues?.allowed_websites?.join(", ")}
-            placeholder="github.com, docs.rs"
-          />
-        </label>
-        <p className="field-hint">
-          Enter domains separated by commas. Subdomains are included automatically.
-        </p>
+
+        <CandidatePicker
+          id="allowed_apps_picker"
+          label="Allowed applications"
+          selected={allowedApps}
+          onChange={setAllowedApps}
+          candidates={appPickerCandidates}
+          loading={appLoading}
+          error={appError}
+          onRetry={loadApps}
+          sourceOrder={APP_SOURCE_ORDER}
+          sourceLabels={APP_SOURCE_LABELS}
+          placeholder="Search apps or type an executable, e.g. zed.exe"
+          freeTextLabel="Add app"
+          disabled={isSubmitting}
+          footer={
+            <p className="field-hint">
+              Pick apps or type an executable name and press Enter. Commas paste multiple
+              entries.
+            </p>
+          }
+        />
+
+        <CandidatePicker
+          id="allowed_websites_picker"
+          label="Allowed websites"
+          selected={allowedWebsites}
+          onChange={setAllowedWebsites}
+          candidates={websitePickerCandidates}
+          loading={websiteLoading}
+          error={websiteError}
+          onRetry={() => loadWebsites(includeBookmarks)}
+          sourceOrder={WEBSITE_SOURCE_ORDER}
+          sourceLabels={WEBSITE_SOURCE_LABELS}
+          placeholder="Search domains or type one, e.g. github.com"
+          freeTextLabel="Add site"
+          disabled={isSubmitting}
+          footer={
+            <>
+              <label className="checkbox-row" htmlFor="include-bookmarks">
+                <input
+                  type="checkbox"
+                  id="include-bookmarks"
+                  checked={includeBookmarks}
+                  onChange={(event) => handleBookmarksChange(event.target.checked)}
+                  disabled={isSubmitting}
+                />
+                Include bookmarks from Chrome, Edge and Firefox
+              </label>
+              <p className="field-hint">
+                Enter domains separated by commas. Subdomains are included automatically.
+                Bookmarks are read locally and only domains/titles are shown; nothing leaves
+                this device.
+              </p>
+            </>
+          }
+        />
+
         <div className="actions">
           <button
             type="button"

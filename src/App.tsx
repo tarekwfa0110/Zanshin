@@ -5,6 +5,7 @@ import "./App.css";
 import type { Activity } from "./Activity";
 import ActivityDetailDialog from "./ActivityDetailDialog";
 import FormModal from "./FormModal";
+import PendingClosureWarnings from "./PendingClosureWarnings";
 import SessionPrepDialog from "./SessionPrepDialog";
 import SessionView from "./SessionView";
 import TopBar from "./TopBar";
@@ -271,6 +272,12 @@ function App() {
         </div>
       )}
 
+      {activeSession && pendingClosures.length > 0 && (
+        <div className="page-alerts">
+          <PendingClosureWarnings pendingClosures={pendingClosures} />
+        </div>
+      )}
+
       {!isLibrary ? (
         activeSession ? (
           <SessionView
@@ -280,7 +287,6 @@ function App() {
             enforcementSupported={enforcementSupported}
             enforcementHealthy={enforcementHealthy}
             enforcementError={enforcementError}
-            pendingClosures={pendingClosures}
             sessionError={sessionError}
             isConfirmingEnd={isConfirmingEnd}
             onRequestEnd={() => setIsConfirmingEnd(true)}

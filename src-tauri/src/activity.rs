@@ -135,7 +135,7 @@ pub(crate) fn canonicalize_allowed_websites(entries: &[String]) -> Vec<String> {
     normalized
 }
 
-fn normalize_website_domain(input: &str) -> Result<String, String> {
+pub(crate) fn normalize_website_domain(input: &str) -> Result<String, String> {
     let input = input.trim();
     if input.is_empty() {
         return Err("Allowed websites cannot contain empty entries.".to_string());

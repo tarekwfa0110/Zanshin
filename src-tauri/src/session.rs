@@ -52,6 +52,14 @@ pub struct WindowPlacement {
     pub work_bottom: i32,
 }
 
+/// Identifies one specific process instance (pid + creation time), so a
+/// recycled pid never aliases a later process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ProcessIdentity {
+    pub pid: u32,
+    pub created_at: i64,
+}
+
 /// An app enforcement closed during a session, remembered so the user can
 /// be offered to reopen it when the session ends. `path` may be unavailable
 /// for protected processes; such entries can be listed but not relaunched.
@@ -62,6 +70,8 @@ pub struct ClosedApp {
     pub title: Option<String>,
     #[serde(default)]
     pub placement: Option<WindowPlacement>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_identity: Option<ProcessIdentity>,
 }
 
 /// Grace period between the graceful close request and the force kill,
@@ -204,6 +214,10 @@ pub fn confirm_pending_exits(
                     path: close.path,
                     title: close.title,
                     placement: close.placement,
+                    process_identity: Some(ProcessIdentity {
+                        pid: identity.0,
+                        created_at: identity.1,
+                    }),
                 },
             );
             confirmed += 1;
@@ -314,6 +328,19 @@ const PROTECTED_PROCESS_NAMES: &[&str] = &[
     "system",
     "registry",
 ];
+
+/// True when enforcement protects this executable name (system shell/UI
+/// processes and Zanshin itself). Used both by enforcement and by candidate
+/// discovery so the picker never suggests a process that cannot be blocked.
+pub(crate) fn is_protected_process_name(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    let exe = if lower.ends_with(".exe") {
+        lower
+    } else {
+        format!("{lower}.exe")
+    };
+    PROTECTED_PROCESS_NAMES.contains(&exe.as_str())
+}
 
 /// Browsers that carry the website session and have supported Focus
 /// Guard website enforcement (Chrome and Edge only). When an activity
@@ -748,6 +775,7 @@ mod tests {
             path: Some(r"C:\Apps\Zed.exe".into()),
             title: Some("Zed".into()),
             placement: Some(placement.clone()),
+            process_identity: None,
         };
         let json = serde_json::to_string(&record).unwrap();
         let round_trip: ClosedApp = serde_json::from_str(&json).unwrap();
@@ -764,6 +792,7 @@ mod tests {
                 path: Some(r"C:\Apps\Zed.exe".into()),
                 title: Some("Zed".into()),
                 placement: None,
+                process_identity: None,
             },
         );
         record_closed_app(
@@ -771,8 +800,9 @@ mod tests {
             ClosedApp {
                 name: "zed.exe".into(),
                 path: Some(r"c:\apps\zed.exe".into()),
-                title: Some("Zed — other window".into()),
+                title: Some("Zed - other window".into()),
                 placement: None,
+                process_identity: None,
             },
         );
         record_closed_app(
@@ -782,6 +812,7 @@ mod tests {
                 path: None,
                 title: None,
                 placement: None,
+                process_identity: None,
             },
         );
         assert_eq!(closed.len(), 2);
@@ -819,6 +850,10 @@ mod tests {
         );
         assert!(pending.is_empty());
         assert_eq!(closed.len(), 1);
+        assert_eq!(
+            closed[0].process_identity.map(|identity| identity.pid),
+            Some(123)
+        );
     }
 
     #[cfg(windows)]
@@ -862,6 +897,10 @@ mod tests {
                 path: Some(r"C:\Apps\zed.exe".into()),
                 title: Some("Window".into()),
                 placement: None,
+                process_identity: Some(super::ProcessIdentity {
+                    pid: 123,
+                    created_at: 456,
+                }),
             }]
         );
     }

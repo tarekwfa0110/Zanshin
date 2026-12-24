@@ -1,4 +1,5 @@
 mod activity;
+mod discovery;
 mod session;
 #[cfg(windows)]
 mod win32;
@@ -14,7 +15,12 @@ struct EnforcementHealthState(Mutex<EnforcementHealth>);
 struct ClosedAppsSnapshot {
     batch_id: u64,
     apps: Vec<ClosedApp>,
+    #[serde(default)]
+    consumed_identities: Vec<ProcessIdentity>,
 }
+/// Failed relaunches whose re-persist failed; retained until the recovery list
+/// can be written again so they stay available for retry.
+struct FailedClosedAppsRetry(Mutex<Vec<ClosedApp>>);
 
 #[derive(Clone, serde::Serialize)]
 struct ReopenOutcome {
@@ -41,8 +47,8 @@ struct EnforcementHealth {
 use fs2::FileExt;
 use session::{
     enforce_allowed_apps, new_session_id, read_active_session, unix_now, write_active_session,
-    ActiveSession, ClosedApp, EnforcementOutcome, EnforcementRunner, ReadActiveSessionError,
-    RunnerError, ScannedApp, Win32Runner,
+    ActiveSession, ClosedApp, EnforcementOutcome, EnforcementRunner, ProcessIdentity,
+    ReadActiveSessionError, RunnerError, ScannedApp, Win32Runner,
 };
 use std::{collections::HashMap, time::Duration};
 use std::{
@@ -286,6 +292,48 @@ fn active_session_file(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(app_data_dir(app)?.join("active_session.json"))
 }
 
+/// Application suggestions for the activity editor: running apps, installed
+/// apps from the Uninstall registry/App Paths, and Start Menu shortcuts.
+/// Discovery can involve registry, COM and disk reads, so it runs off the
+/// async runtime's worker threads.
+#[tauri::command]
+async fn get_app_candidates() -> Result<Vec<discovery::AppCandidate>, String> {
+    tauri::async_runtime::spawn_blocking(discovery::app_candidates)
+        .await
+        .map_err(|error| format!("Could not load application suggestions: {error}"))?
+}
+
+/// Website suggestions: domains already used by activities, optional
+/// read-only browser bookmarks (only when `include_bookmarks` is true), and
+/// a small bundled common-domain list.
+#[tauri::command]
+async fn get_website_candidates(
+    app: AppHandle,
+    include_bookmarks: bool,
+) -> Result<Vec<discovery::WebsiteCandidate>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let existing_domains = {
+            let _store_lock = acquire_store_lock(&app)?;
+            match read_activities(&app) {
+                Ok(activities) => activities
+                    .into_iter()
+                    .flat_map(|activity| activity.allowed_websites)
+                    .collect::<Vec<_>>(),
+                Err(error) => {
+                    eprintln!("Could not read activities for website suggestions: {error}");
+                    Vec::new()
+                }
+            }
+        };
+        Ok(discovery::website_candidates(
+            include_bookmarks,
+            &existing_domains,
+        ))
+    })
+    .await
+    .map_err(|error| format!("Could not load website suggestions: {error}"))?
+}
+
 #[tauri::command]
 fn get_active_session(
     app: AppHandle,
@@ -501,12 +549,17 @@ fn teardown_pending(
     pending: &mut session::PendingProcesses,
     closed: &mut Vec<ClosedApp>,
     backlog: &mut session::PendingProcesses,
+    backlog_deadlines: &mut HashMap<(u32, i64), Instant>,
 ) -> Option<String> {
     let mut errors: Vec<String> = Vec::new();
     if let Err(error) = reconcile_pending_exits(app, pending, closed) {
         errors.push(format!("Could not confirm closed apps: {error}"));
     }
-    backlog.extend(pending.drain());
+    let deadline = Instant::now() + RECOVERY_BACKLOG_WINDOW;
+    for (identity, close) in pending.drain() {
+        backlog.insert(identity, close);
+        backlog_deadlines.insert(identity, deadline);
+    }
     match publish_closed_apps(app, closed) {
         // Only clear the buffer once the records are durably written; on
         // failure the next pass retries the same entries.
@@ -584,6 +637,54 @@ fn persist_closed_apps(app: &AppHandle, data: &ClosedAppsSnapshot) -> Result<(),
     write_atomically(&path, &bytes)
 }
 
+const MAX_CONSUMED_IDENTITIES: usize = 500;
+
+/// Remember which process instances the user already consumed (reopened or
+/// dismissed) so a slower second desktop instance cannot publish a delayed
+/// confirmation into a later, already-consumed batch.
+fn mark_identities_consumed(data: &mut ClosedAppsSnapshot, apps: &[ClosedApp]) {
+    for app in apps {
+        let Some(identity) = app.process_identity else {
+            continue;
+        };
+        if !data.consumed_identities.contains(&identity) {
+            data.consumed_identities.push(identity);
+        }
+    }
+    if data.consumed_identities.len() > MAX_CONSUMED_IDENTITIES {
+        let excess = data.consumed_identities.len() - MAX_CONSUMED_IDENTITIES;
+        data.consumed_identities.drain(..excess);
+    }
+}
+
+fn is_identity_consumed(data: &ClosedAppsSnapshot, app: &ClosedApp) -> bool {
+    app.process_identity
+        .is_some_and(|identity| data.consumed_identities.contains(&identity))
+}
+
+/// Re-add failed relaunch entries retained in memory after a failed persist.
+/// Caller holds the recovery lock. Failed entries are deliberately re-added
+/// even though their identity is marked consumed: they never launched.
+fn flush_failed_closed_apps_locked(
+    app: &AppHandle,
+    pending: &mut Vec<ClosedApp>,
+) -> Result<(), String> {
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let mut data = read_closed_apps(app)?;
+    let before = data.apps.len();
+    for entry in pending.iter() {
+        session::record_closed_app(&mut data.apps, entry.clone());
+    }
+    if data.apps.len() != before {
+        data.batch_id += 1;
+        persist_closed_apps(app, &data)?;
+    }
+    pending.clear();
+    Ok(())
+}
+
 /// Merge newly confirmed closures into the on-disk recovery list and
 /// persist it. The disk copy is authoritative and re-read under the
 /// cross-process lock, so a publish never discards entries another
@@ -597,6 +698,9 @@ fn publish_closed_apps(app: &AppHandle, closed: &[ClosedApp]) -> Result<(), Stri
     let mut data = read_closed_apps(app)?;
     let before = data.apps.len();
     for entry in closed {
+        if is_identity_consumed(&data, entry) {
+            continue;
+        }
         session::record_closed_app(&mut data.apps, entry.clone());
     }
     if data.apps.len() == before {
@@ -643,17 +747,32 @@ fn get_pending_closures(
 #[tauri::command]
 fn get_closed_apps(app: AppHandle) -> Result<ClosedAppsSnapshot, String> {
     let _recovery_lock = acquire_recovery_lock(&app)?;
+    let retry_state = app.state::<FailedClosedAppsRetry>();
+    let mut pending = retry_state
+        .0
+        .lock()
+        .map_err(|_| "Failed-relaunch list is unavailable.".to_string())?;
+    flush_failed_closed_apps_locked(&app, &mut pending)?;
+    drop(pending);
     read_closed_apps(&app)
 }
 
 #[tauri::command]
 fn dismiss_closed_apps(app: AppHandle, batch_id: u64) -> Result<(), String> {
     let _recovery_lock = acquire_recovery_lock(&app)?;
+    let retry_state = app.state::<FailedClosedAppsRetry>();
+    let mut pending = retry_state
+        .0
+        .lock()
+        .map_err(|_| "Failed-relaunch list is unavailable.".to_string())?;
+    flush_failed_closed_apps_locked(&app, &mut pending)?;
+    drop(pending);
     let mut data = read_closed_apps(&app)?;
     if data.batch_id != batch_id {
         return Err("The closed-app list changed; review the updated list.".to_string());
     }
-    data.apps.clear();
+    let apps = std::mem::take(&mut data.apps);
+    mark_identities_consumed(&mut data, &apps);
     data.batch_id += 1;
     persist_closed_apps(&app, &data)?;
     Ok(())
@@ -672,6 +791,13 @@ fn reopen_closed_apps(app: AppHandle, batch_id: u64) -> Result<ReopenOutcome, St
         .map_err(|_| "Session state is unavailable.".to_string())?;
     let _store_lock = acquire_store_lock(&app)?;
     let _recovery_lock = acquire_recovery_lock(&app)?;
+    let retry_state = app.state::<FailedClosedAppsRetry>();
+    let mut pending = retry_state
+        .0
+        .lock()
+        .map_err(|_| "Failed-relaunch list is unavailable.".to_string())?;
+    flush_failed_closed_apps_locked(&app, &mut pending)?;
+    drop(pending);
 
     let path = active_session_file(&app)?;
     match read_active_session(&path) {
@@ -698,6 +824,7 @@ fn reopen_closed_apps(app: AppHandle, batch_id: u64) -> Result<ReopenOutcome, St
         return Err("The closed-app list changed; review the updated list.".to_string());
     }
     let closed = std::mem::take(&mut data.apps);
+    mark_identities_consumed(&mut data, &closed);
     data.batch_id += 1;
     // Persist the removal before launching so a crash cannot offer the
     // same app again (and launch it twice) from a stale batch.
@@ -750,7 +877,22 @@ fn reopen_closed_apps(app: AppHandle, batch_id: u64) -> Result<ReopenOutcome, St
             session::record_closed_app(&mut data.apps, entry.clone());
         }
         data.batch_id += 1;
-        persist_closed_apps(&app, &data)?;
+        if let Err(error) = persist_closed_apps(&app, &data) {
+            let state = app.state::<FailedClosedAppsRetry>();
+            match state.0.lock() {
+                Ok(mut pending) => {
+                    for entry in failed {
+                        session::record_closed_app(&mut pending, entry);
+                    }
+                }
+                Err(_) => {
+                    return Err(format!(
+                        "{error}; failed relaunches could not be retained for retry"
+                    ));
+                }
+            }
+            return Err(error);
+        }
     }
 
     Ok(ReopenOutcome {
@@ -772,26 +914,27 @@ fn start_session_monitor(app: AppHandle) {
         // ended. Retried with read-only identity checks only; the backlog
         // never closes or kills anything.
         let mut recovery_backlog: session::PendingProcesses = HashMap::new();
-        let mut backlog_until: Option<Instant> = None;
+        let mut backlog_deadlines: HashMap<(u32, i64), Instant> = HashMap::new();
         let mut last_backlog_retry: Option<Instant> = None;
         let mut last_session_id: Option<String> = None;
         loop {
             std::thread::sleep(Duration::from_secs(2));
 
             if recovery_backlog.is_empty() {
-                backlog_until = None;
+                backlog_deadlines.clear();
             } else {
-                match backlog_until {
-                    None => {
-                        backlog_until = Some(Instant::now() + RECOVERY_BACKLOG_WINDOW);
-                    }
-                    Some(until) if Instant::now() >= until => {
-                        // These instances stayed alive well past the
-                        // session; stop probing them in the background.
-                        recovery_backlog.clear();
-                        backlog_until = None;
-                    }
-                    Some(_) => {}
+                backlog_deadlines.retain(|identity, _| recovery_backlog.contains_key(identity));
+                let now = Instant::now();
+                let expired: Vec<(u32, i64)> = backlog_deadlines
+                    .iter()
+                    .filter_map(|(identity, until)| (*until <= now).then_some(*identity))
+                    .collect();
+                for identity in expired {
+                    backlog_deadlines.remove(&identity);
+                    recovery_backlog.remove(&identity);
+                }
+                if recovery_backlog.is_empty() {
+                    backlog_deadlines.clear();
                 }
             }
 
@@ -861,6 +1004,7 @@ fn start_session_monitor(app: AppHandle) {
                                 &mut pending_processes,
                                 &mut closed_this_session,
                                 &mut recovery_backlog,
+                                &mut backlog_deadlines,
                             );
                             publish_pending_closures(&app, &HashMap::new());
                             last_session_id = None;
@@ -894,6 +1038,7 @@ fn start_session_monitor(app: AppHandle) {
                             &mut pending_processes,
                             &mut closed_this_session,
                             &mut recovery_backlog,
+                            &mut backlog_deadlines,
                         );
                         publish_pending_closures(&app, &HashMap::new());
                         last_session_id = None;
@@ -913,6 +1058,7 @@ fn start_session_monitor(app: AppHandle) {
                             &mut pending_processes,
                             &mut closed_this_session,
                             &mut recovery_backlog,
+                            &mut backlog_deadlines,
                         );
                         publish_pending_closures(&app, &HashMap::new());
                         let message = match teardown_error {
@@ -938,6 +1084,7 @@ fn start_session_monitor(app: AppHandle) {
                     &mut pending_processes,
                     &mut closed_this_session,
                     &mut recovery_backlog,
+                    &mut backlog_deadlines,
                 );
                 publish_pending_closures(&app, &HashMap::new());
                 last_session_id = Some(active.session_id.clone());
@@ -1034,6 +1181,7 @@ pub fn run() {
             EnforcementHealth::default(),
         )))
         .manage(PendingClosuresState(Mutex::new(Vec::new())))
+        .manage(FailedClosedAppsRetry(Mutex::new(Vec::new())))
         .setup(|app| {
             start_session_monitor(app.handle().clone());
             Ok(())
@@ -1044,6 +1192,8 @@ pub fn run() {
             add_activity,
             delete_activity,
             update_activity,
+            get_app_candidates,
+            get_website_candidates,
             get_active_session,
             start_session,
             end_session,

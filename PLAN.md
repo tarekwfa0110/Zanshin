@@ -110,10 +110,13 @@ than `GetProcessTimes` FILETIME ticks), and offers no window-handle or
 Authenticode APIs. The `windows` crate is used directly for the needed
 Win32 surface.
 
-## Phase 2 — Pickers instead of typing (apps & websites dropdowns)
+## Phase 2 — Pickers instead of typing (apps & websites dropdowns) — [x] implemented
 
 New backend commands feeding combobox/multi-select UI in the activity form;
-free-text entry remains as fallback.
+free-text entry remains as fallback. Discovery lives in
+`src-tauri/src/discovery.rs` and runs off the async runtime via
+`spawn_blocking`; the UI is `src/CandidatePicker.tsx` used by
+`src/FormModal.tsx`.
 
 ### Apps (`get_app_candidates`)
 Merge, dedupe by exe name, grouped in the UI:
@@ -126,6 +129,9 @@ Merge, dedupe by exe name, grouped in the UI:
    name→exe mapping.
 3. **Start Menu shortcuts** — `SHGetKnownFolderPath(FOLDERID_Programs)`
    (+ Common Programs), resolve `.lnk` via `IShellLink`/`IPersistFile`.
+Display names are upgraded from running/installed metadata while the primary
+source group follows Running > Installed > Shortcut; protected processes are
+filtered out so the picker never suggests something enforcement cannot close.
 Later: real icons via `SHGetFileInfoW`; Store apps via
 `Windows.Management.Deployment.PackageManager` (WinRT) if needed.
 
@@ -133,8 +139,10 @@ Later: real icons via `SHGetFileInfoW`; Store apps via
 1. Domains already used in other activities (canonicalized).
 2. Browser bookmarks, read-only and opt-in: Chrome/Edge `Bookmarks` JSON
    under the user-data dir; Firefox `places.sqlite` (copy-then-read,
-   `moz_places` domains only).
+   `moz_places` domains only, via bundled SQLite).
 3. A small bundled list of common study/work domains.
+Bookmarks are only read after the user ticks the opt-in checkbox; the picker
+groups suggestions by source and supports search and free-text entry.
 Never read browsing history silently; manual domain entry and existing
 validation stay.
 

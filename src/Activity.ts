@@ -7,6 +7,19 @@ export type Activity = {
     allowed_websites: string[];
 };
 
+export type AppCandidate = {
+    exe: string;
+    name: string;
+    source: string;
+    path?: string | null;
+};
+
+export type WebsiteCandidate = {
+    domain: string;
+    title?: string | null;
+    source: string;
+};
+
 export type WindowPlacement = {
     show_cmd: number;
     flags: number;
@@ -24,11 +37,17 @@ export type WindowPlacement = {
     work_bottom: number;
 };
 
+export type ProcessIdentity = {
+    pid: number;
+    created_at: number;
+};
+
 export type ClosedApp = {
     name: string;
     path: string | null;
     title: string | null;
     placement?: WindowPlacement | null;
+    process_identity?: ProcessIdentity | null;
 };
 
 export type ClosedAppsBatch = {

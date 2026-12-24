@@ -99,6 +99,10 @@ During an active session, only the activity's allowed domains (and their subdoma
 
 The native host accepts only a read-only `get_state` request, validates the calling extension ID against the locally registered IDs, and returns only the active session ID, end time, and allowed website domains. It does not expose activity names, allowed applications, or other app data. The host canonicalizes and bounds website entries before returning them, so sessions created by older builds are limited to plain domains and stay within the native message limit. The host re-checks the registered ID list on every request, so removing an extension ID or running the uninstaller stops an already-open host on its next poll.
 
+## Activity pickers
+
+The activity editor suggests allowed apps and websites while still accepting free-text entry. App suggestions come from running windowed processes, the Windows Uninstall registry keys and App Paths, and Start Menu shortcuts, deduplicated by executable name and grouped by source. Website suggestions come from domains already used by activities, a small bundled list of study/work sites, and optionally browser bookmarks. Bookmarks are read-only and only loaded after ticking the opt-in checkbox; Chrome, Edge, and Firefox bookmark files are read locally via a temporary SQLite copy for Firefox, and only domains and titles are shown. Nothing is uploaded.
+
 ## Data storage
 
 Activities are stored in `activities.json` inside the app data directory. Writes are atomic (temp file + rename) and validated on add/update. Delete is immediate; there is no undo.

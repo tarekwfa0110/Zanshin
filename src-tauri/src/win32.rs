@@ -17,6 +17,7 @@ use windows::Win32::Foundation::{
     CloseHandle, ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES, FILETIME, HANDLE, HWND, LPARAM,
     RECT, WPARAM,
 };
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWM_CLOAKED_SHELL};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
@@ -41,10 +42,11 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetWindowPlacement, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed, PostMessageW,
-    SetForegroundWindow, SetWindowPlacement, ShowWindow, SHOW_WINDOW_CMD, SW_SHOWMAXIMIZED,
-    SW_SHOWMINIMIZED, SW_SHOWNORMAL, WINDOWPLACEMENT, WINDOWPLACEMENT_FLAGS, WM_CLOSE,
+    EnumWindows, GetWindow, GetWindowLongW, GetWindowPlacement, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+    IsZoomed, PostMessageW, SetForegroundWindow, SetWindowPlacement, ShowWindow, GWL_STYLE,
+    GW_OWNER, SHOW_WINDOW_CMD, SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, SW_SHOWNORMAL, WINDOWPLACEMENT,
+    WINDOWPLACEMENT_FLAGS, WM_CLOSE, WS_CAPTION, WS_THICKFRAME,
 };
 
 const STILL_ACTIVE_CODE: u32 = 259;
@@ -161,6 +163,27 @@ fn process_still_running(pid: u32, expected_created_at: i64) -> bool {
     }
 }
 
+/// DWM-cloaked windows (for example suspended UWP frames or hidden app
+/// windows) can still report `IsWindowVisible`. Windows on other virtual
+/// desktops are shell-cloaked, so they must stay visible to enforcement.
+fn is_window_cloaked(hwnd: HWND) -> bool {
+    let mut cloaked = 0u32;
+    // SAFETY: hwnd is valid and cloaked is a live u32 matching the size
+    // passed to DwmGetWindowAttribute.
+    let result = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut u32 as *mut c_void,
+            std::mem::size_of::<u32>() as u32,
+        )
+    };
+    if result.is_err() {
+        return false;
+    }
+    cloaked != 0 && (cloaked & DWM_CLOAKED_SHELL) == 0
+}
+
 struct VisibleWindows {
     by_pid: HashMap<u32, (HWND, bool)>,
 }
@@ -171,7 +194,7 @@ fn visible_windows_by_pid() -> Result<HashMap<u32, HWND>, String> {
         // EnumWindows below, and the callback only runs during that call.
         let windows = unsafe { &mut *(lparam.0 as *mut VisibleWindows) };
         // SAFETY: hwnd is provided by EnumWindows and is only queried.
-        if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+        if !unsafe { IsWindowVisible(hwnd) }.as_bool() || is_window_cloaked(hwnd) {
             return BOOL(1);
         }
         let mut pid = 0u32;
@@ -214,52 +237,112 @@ fn visible_windows_by_pid() -> Result<HashMap<u32, HWND>, String> {
         .collect())
 }
 
-fn choose_main_window(pid: u32) -> Option<HWND> {
+fn visible_windows_for_pid(pid: u32) -> Vec<HWND> {
+    struct PidWindowList {
+        pid: u32,
+        windows: Vec<HWND>,
+    }
+
     unsafe extern "system" fn callback(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        // SAFETY: lparam is the &mut WindowLookup passed synchronously to
+        // SAFETY: lparam is the &mut PidWindowList passed synchronously to
         // EnumWindows below.
-        let lookup = unsafe { &mut *(lparam.0 as *mut WindowLookup) };
+        let list = unsafe { &mut *(lparam.0 as *mut PidWindowList) };
         // SAFETY: hwnd is provided by EnumWindows and is only queried.
-        if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+        if !unsafe { IsWindowVisible(hwnd) }.as_bool() || is_window_cloaked(hwnd) {
             return BOOL(1);
         }
-        let mut owner = 0u32;
-        // SAFETY: hwnd is valid and owner points to a live value.
-        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut owner)) };
-        if owner != lookup.pid {
-            return BOOL(1);
-        }
-        // SAFETY: hwnd is valid; IsWindowEnabled only reads window state.
-        if unsafe { IsWindowEnabled(hwnd) }.as_bool() {
-            lookup.enabled = Some(hwnd);
-            return BOOL(0);
-        }
-        if lookup.visible.is_none() {
-            lookup.visible = Some(hwnd);
+        let mut owner_pid = 0u32;
+        // SAFETY: hwnd is valid and owner_pid points to a live value.
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut owner_pid)) };
+        if owner_pid == list.pid {
+            list.windows.push(hwnd);
         }
         BOOL(1)
     }
 
-    let mut lookup = WindowLookup {
+    let mut list = PidWindowList {
         pid,
-        enabled: None,
-        visible: None,
+        windows: Vec::new(),
     };
-    // SAFETY: the callback and the pointer to `lookup` remain valid for the
+    // SAFETY: the callback and pointer to `list` remain valid for the
     // synchronous EnumWindows call.
     let _ = unsafe {
         EnumWindows(
             Some(callback),
-            LPARAM(&mut lookup as *mut WindowLookup as isize),
+            LPARAM(&mut list as *mut PidWindowList as isize),
         )
     };
-    lookup.enabled.or(lookup.visible)
+    list.windows
 }
 
-struct WindowLookup {
-    pid: u32,
-    enabled: Option<HWND>,
-    visible: Option<HWND>,
+fn window_is_enabled(hwnd: HWND) -> bool {
+    // SAFETY: hwnd is valid; IsWindowEnabled only reads window state.
+    unsafe { IsWindowEnabled(hwnd) }.as_bool()
+}
+
+fn window_is_unowned(hwnd: HWND) -> bool {
+    // SAFETY: hwnd is valid; GetWindow only reads relationship state.
+    unsafe { GetWindow(hwnd, GW_OWNER) }.is_err()
+}
+
+fn window_has_frame(hwnd: HWND) -> bool {
+    // SAFETY: hwnd is valid; GetWindowLongW only reads window state.
+    let style = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32;
+    style & (WS_CAPTION.0 | WS_THICKFRAME.0) != 0
+}
+
+fn choose_main_window(pid: u32) -> Option<HWND> {
+    let mut best: Option<(HWND, u8)> = None;
+    for hwnd in visible_windows_for_pid(pid) {
+        let score = u8::from(window_is_enabled(hwnd)) * 4
+            + u8::from(window_is_unowned(hwnd)) * 2
+            + u8::from(window_has_frame(hwnd));
+        if best.is_none_or(|(_, best_score)| score > best_score) {
+            best = Some((hwnd, score));
+        }
+    }
+    best.map(|(hwnd, _)| hwnd)
+}
+
+/// Windows that should receive the graceful close request. Prefer every
+/// visible, enabled, unowned top-level window (each unsaved document window
+/// gets its own save prompt); fall back to delayed/disabled visible windows
+/// when an app has no such window.
+fn close_request_windows(pid: u32) -> Vec<HWND> {
+    let windows = visible_windows_for_pid(pid);
+    let primary: Vec<HWND> = windows
+        .iter()
+        .copied()
+        .filter(|&hwnd| window_is_enabled(hwnd) && window_is_unowned(hwnd))
+        .collect();
+    if !primary.is_empty() {
+        return primary;
+    }
+    let enabled: Vec<HWND> = windows
+        .iter()
+        .copied()
+        .filter(|&hwnd| window_is_enabled(hwnd))
+        .collect();
+    if !enabled.is_empty() {
+        return enabled;
+    }
+    windows.into_iter().take(1).collect()
+}
+
+/// A real framed main window, used so saved placement is not applied to an
+/// early splash screen. A frameless splash can still appear alongside it.
+fn choose_restorable_window(pid: u32) -> Option<HWND> {
+    let mut best: Option<(HWND, bool)> = None;
+    for hwnd in visible_windows_for_pid(pid) {
+        if !window_is_unowned(hwnd) || !window_has_frame(hwnd) {
+            continue;
+        }
+        let enabled = window_is_enabled(hwnd);
+        if best.is_none_or(|(_, best_enabled)| enabled && !best_enabled) {
+            best = Some((hwnd, enabled));
+        }
+    }
+    best.map(|(hwnd, _)| hwnd)
 }
 
 fn window_title(hwnd: HWND) -> Option<String> {
@@ -361,12 +444,20 @@ pub(crate) fn request_close(pid: u32, created_at_at_scan: i64) -> CloseRequest {
     else {
         return CloseRequest::skipped();
     };
-    let Some(hwnd) = choose_main_window(pid) else {
+    let targets = close_request_windows(pid);
+    if targets.is_empty() {
         let _ = handle;
         return CloseRequest::skipped();
-    };
-    let placement = capture_window_placement(hwnd);
-    let posted = unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) }.is_ok();
+    }
+    let placement = choose_main_window(pid).and_then(capture_window_placement);
+    let mut posted = false;
+    for hwnd in targets {
+        // SAFETY: hwnd came from EnumWindows for this live pid and the close
+        // message carries no pointers.
+        if unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) }.is_ok() {
+            posted = true;
+        }
+    }
     let _ = handle;
     if posted {
         CloseRequest {
@@ -475,11 +566,16 @@ pub(crate) fn restore_window_placement_for_pid(pid: u32, placement: &WindowPlace
     // delay; poll for a few seconds before giving up.
     let deadline = Instant::now() + Duration::from_secs(8);
     loop {
-        if let Some(hwnd) = choose_main_window(pid) {
+        if let Some(hwnd) = choose_restorable_window(pid) {
             apply_window_placement(hwnd, placement);
             return;
         }
         if Instant::now() >= deadline {
+            // No framed main window appeared; fall back to whatever visible
+            // window exists at the deadline.
+            if let Some(hwnd) = choose_main_window(pid) {
+                apply_window_placement(hwnd, placement);
+            }
             return;
         }
         std::thread::sleep(Duration::from_millis(100));

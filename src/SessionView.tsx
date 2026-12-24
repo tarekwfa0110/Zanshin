@@ -1,7 +1,6 @@
 import type { Activity } from "./Activity";
 import SessionControls from "./SessionControls";
 import { formatClock } from "./tatami";
-import type { PendingClosure } from "./useActiveSession";
 
 const R = 132;
 const C = 2 * Math.PI * R;
@@ -13,7 +12,6 @@ type SessionViewProps = {
   enforcementSupported: boolean;
   enforcementHealthy: boolean;
   enforcementError: string | null;
-  pendingClosures: PendingClosure[];
   sessionError: string | null;
   isConfirmingEnd: boolean;
   onRequestEnd: () => void;
@@ -28,7 +26,6 @@ export default function SessionView({
   enforcementSupported,
   enforcementHealthy,
   enforcementError,
-  pendingClosures,
   sessionError,
   isConfirmingEnd,
   onRequestEnd,
@@ -91,6 +88,8 @@ export default function SessionView({
             <p className="s-note">
               Apps outside this activity’s allowed list are closed until the session ends; you’ll
               be offered to reopen them afterwards.
+              {activity.allowed_websites.length > 0 &&
+                " Validly signed Chrome and Edge stay open because this activity allows websites."}
             </p>
           ) : enforcementError ? (
             <p role="alert" className="callout alert s-callout">
@@ -107,23 +106,11 @@ export default function SessionView({
         )}
         {activity.allowed_apps.length === 0 && (
           <p className="s-note warn">
-            No apps allowed — every visible app will be closed.
+            {activity.allowed_websites.length > 0
+              ? "No apps allowed - every visible app except validly signed Chrome and Edge will be closed."
+              : "No apps allowed - every visible app will be closed."}
           </p>
         )}
-        {pendingClosures
-          .map((close) => ({
-            ...close,
-            secondsLeft: Math.max(
-              0,
-              Math.ceil(close.expires_at - Math.floor(Date.now() / 1000)),
-            ),
-          }))
-          .filter((close) => close.secondsLeft <= 5)
-          .map((close) => (
-            <p key={`${close.name}:${close.expires_at}`} role="alert" className="callout warning s-callout">
-              {close.name} will close in {close.secondsLeft}s — save your work now.
-            </p>
-          ))}
         {sessionError && (
           <p role="alert" className="callout alert s-callout">
             {sessionError}
