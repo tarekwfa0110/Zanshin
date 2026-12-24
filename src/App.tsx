@@ -1,14 +1,20 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { Link, useLocation } from "react-router-dom";
+import { Link, useLocation, useNavigate } from "react-router-dom";
 import "./App.css";
-import type { Activity } from "./Activity";
+import "./Phase4.css";
+import type { Activity, SessionHistoryEntry } from "./Activity";
 import ActivityDetailDialog from "./ActivityDetailDialog";
+import DiagnosticsPage from "./DiagnosticsPage";
 import FormModal from "./FormModal";
+import OnboardingDialog from "./OnboardingDialog";
 import PendingClosureWarnings from "./PendingClosureWarnings";
 import SessionPrepDialog from "./SessionPrepDialog";
 import SessionView from "./SessionView";
-import TopBar from "./TopBar";
+import SettingsPage from "./SettingsPage";
+import StatsPage from "./StatsPage";
+import TopBar, { type TopBarPage } from "./TopBar";
+import type { Settings } from "./Settings";
 import { ArrowIcon, PencilIcon, SearchIcon } from "./icons";
 import {
   accessPreview,
@@ -17,46 +23,26 @@ import {
   kanjiForCategory,
   pad2,
 } from "./tatami";
+import { recommendActivities } from "./recommender";
 import { useActiveSession } from "./useActiveSession";
 
-function parseTypicalTimeToMinutes(value: string) {
-  const [hoursText, minutesText] = value.split(":");
-  const hours = Number(hoursText);
-  const minutes = Number(minutesText);
-
-  if (
-    Number.isNaN(hours) ||
-    Number.isNaN(minutes) ||
-    hours < 0 ||
-    hours > 23 ||
-    minutes < 0 ||
-    minutes > 59
-  ) {
-    return null;
-  }
-
-  return hours * 60 + minutes;
-}
-
-function scoreActivity(activity: Activity) {
-  const now = new Date();
-  const currentMinutes = now.getHours() * 60 + now.getMinutes();
-  const typicalMinutes = parseTypicalTimeToMinutes(activity.typical_time);
-
-  const timeDistance =
-    typicalMinutes === null ? 720 : Math.abs(typicalMinutes - currentMinutes);
-  const wrappedTimeDistance = Math.min(timeDistance, 1440 - timeDistance);
-  const timeScore = Math.max(0, 720 - wrappedTimeDistance);
-  const durationScore = Math.max(0, 180 - activity.duration_minutes);
-
-  return timeScore + durationScore;
+function pageForPath(pathname: string): TopBarPage {
+  if (pathname === "/all-activities") return "activities";
+  if (pathname === "/stats") return "stats";
+  if (pathname === "/settings") return "settings";
+  if (pathname === "/diagnostics") return "diagnostics";
+  return "today";
 }
 
 function App() {
   const location = useLocation();
-  const isLibrary = location.pathname === "/all-activities";
+  const navigate = useNavigate();
+  const page = pageForPath(location.pathname);
+  const isLibrary = page === "activities";
 
   const [activities, setActivities] = useState<Activity[]>([]);
+  const [history, setHistory] = useState<SessionHistoryEntry[]>([]);
+  const [justFinishedActivityId, setJustFinishedActivityId] = useState<number | null>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
@@ -65,6 +51,7 @@ function App() {
   const [chosenActivity, setChosenActivity] = useState<Activity | null>(null);
   const [editorState, setEditorState] = useState<{ activity: Activity | null } | null>(null);
   const [prepActivity, setPrepActivity] = useState<Activity | null>(null);
+  const [showOnboarding, setShowOnboarding] = useState(false);
   const [query, setQuery] = useState("");
   const dialogReturnFocusRef = useRef<HTMLElement | null>(null);
   const editRequestRef = useRef(0);
@@ -77,14 +64,19 @@ function App() {
     enforcementHealthy,
     enforcementError,
     remainingSeconds,
+    breakRemainingSeconds,
     sessionError,
     isStarting,
+    isUpdatingSession,
     closedApps,
     pendingClosures,
     reopenClosedApps,
     dismissClosedApps,
     startSession,
     endSession,
+    pauseSession,
+    resumeSession,
+    extendSession,
   } = useActiveSession();
 
   useEffect(() => {
@@ -93,6 +85,100 @@ function App() {
       .catch((error: unknown) => setLoadError(String(error)))
       .finally(() => setIsLoading(false));
   }, []);
+
+  useEffect(() => {
+    invoke<SessionHistoryEntry[]>("get_session_history")
+      .then(setHistory)
+      .catch(() => setHistory([]));
+  }, []);
+
+  // Show the browser-guard onboarding wizard once on first launch.
+  useEffect(() => {
+    invoke<Settings>("get_settings")
+      .then((loaded) => {
+        if (!loaded.onboarding_completed) setShowOnboarding(true);
+      })
+      .catch(() => {});
+  }, []);
+
+  const finishOnboarding = async () => {
+    setShowOnboarding(false);
+    try {
+      const current = await invoke<Settings>("get_settings");
+      if (!current.onboarding_completed) {
+        await invoke<Settings>("update_settings", {
+          settings: { ...current, onboarding_completed: true },
+        });
+      }
+    } catch {
+      // Onboarding completion is best-effort; it is offered again next launch.
+    }
+  };
+
+  // Keyboard shortcuts: Alt+1..5 switch pages, Alt+P pauses/resumes a session.
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (!event.altKey || event.ctrlKey || event.metaKey) return;
+      const target = event.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      switch (event.key) {
+        case "1":
+          event.preventDefault();
+          navigate("/");
+          break;
+        case "2":
+          event.preventDefault();
+          navigate("/all-activities");
+          break;
+        case "3":
+          event.preventDefault();
+          navigate("/stats");
+          break;
+        case "4":
+          event.preventDefault();
+          navigate("/settings");
+          break;
+        case "5":
+          event.preventDefault();
+          navigate("/diagnostics");
+          break;
+        default:
+          if (event.key.toLowerCase() === "p" && activeSession) {
+            event.preventDefault();
+            if (activeSession.paused_at !== null) {
+              void resumeSession();
+            } else {
+              void pauseSession();
+            }
+          }
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [navigate, activeSession, pauseSession, resumeSession]);
+
+  // Refresh history and remember the activity that just finished so the
+  // recommender does not immediately suggest it again.
+  const previousSessionActivityIdRef = useRef<number | null>(null);
+  useEffect(() => {
+    const currentId = activeSession?.activity.id ?? null;
+    const previousId = previousSessionActivityIdRef.current;
+    if (previousId !== null && currentId === null) {
+      setJustFinishedActivityId(previousId);
+      invoke<SessionHistoryEntry[]>("get_session_history")
+        .then(setHistory)
+        .catch(() => {});
+    }
+    previousSessionActivityIdRef.current = currentId;
+  }, [activeSession]);
 
   // Dialogs belong to the page they were opened from.
   useEffect(() => {
@@ -108,10 +194,8 @@ function App() {
 
   const featuredActivities = useMemo(
     () =>
-      [...activities]
-        .sort((first, second) => scoreActivity(second) - scoreActivity(first))
-        .slice(0, 3),
-    [activities],
+      recommendActivities(activities, history, { justFinishedActivityId }).slice(0, 3),
+    [activities, history, justFinishedActivityId],
   );
 
   const filteredActivities = useMemo(() => {
@@ -121,7 +205,7 @@ function App() {
   }, [activities, query]);
 
   const totalSeconds = activeSession
-    ? Math.max(1, activeSession.ends_at - activeSession.started_at)
+    ? Math.max(1, remainingSeconds, activeSession.activity.duration_minutes * 60)
     : 1;
 
   const openDetail = (activity: Activity, trigger: HTMLElement | null) => {
@@ -221,15 +305,12 @@ function App() {
 
   const showGlobalActionError = Boolean(actionError) && !prepActivity && !chosenActivity;
   const showGlobalSessionError =
-    Boolean(sessionError) && !prepActivity && !(activeSession && !isLibrary);
+    Boolean(sessionError) && !prepActivity && !(activeSession && page === "today");
   const hasPageAlerts = Boolean(loadError) || showGlobalActionError || showGlobalSessionError;
 
   return (
     <>
-      <TopBar
-        page={isLibrary ? "activities" : "today"}
-        sessionActive={Boolean(activeSession)}
-      />
+      <TopBar page={page} sessionActive={Boolean(activeSession)} />
 
       {hasPageAlerts && (
         <div className="page-alerts">
@@ -278,20 +359,33 @@ function App() {
         </div>
       )}
 
-      {!isLibrary ? (
+      {page === "settings" ? (
+        <SettingsPage onOpenOnboarding={() => setShowOnboarding(true)} />
+      ) : page === "stats" ? (
+        <StatsPage />
+      ) : page === "diagnostics" ? (
+        <DiagnosticsPage />
+      ) : !isLibrary ? (
         activeSession ? (
           <SessionView
             activity={activeSession.activity}
             remainingSeconds={remainingSeconds}
             totalSeconds={totalSeconds}
+            isPaused={activeSession.paused_at !== null}
+            breakRemainingSeconds={breakRemainingSeconds}
             enforcementSupported={enforcementSupported}
             enforcementHealthy={enforcementHealthy}
             enforcementError={enforcementError}
             sessionError={sessionError}
             isConfirmingEnd={isConfirmingEnd}
+            isUpdatingSession={isUpdatingSession}
             onRequestEnd={() => setIsConfirmingEnd(true)}
             onCancelEnd={() => setIsConfirmingEnd(false)}
             onConfirmEnd={() => void endSession()}
+            onPause={() => void pauseSession()}
+            onBreak={() => void pauseSession(5)}
+            onResume={() => void resumeSession()}
+            onExtend={(minutes) => void extendSession(minutes)}
           />
         ) : (
           <main className="home">
@@ -319,7 +413,7 @@ function App() {
               </div>
             ) : (
               <div className="scrolls">
-                {featuredActivities.map((activity, index) => {
+                {featuredActivities.map(({ activity, reason }, index) => {
                   const category = categoryFor(activity.name);
                   return (
                     <button
@@ -336,6 +430,7 @@ function App() {
                         <span className="no">{pad2(index + 1)}</span>
                       </div>
                       <h2>{activity.name}</h2>
+                      <span className="reason">{reason}</span>
                       <p className="note">{accessPreview(activity)}</p>
                       <div className="sc-foot">
                         <span className="time">{activity.typical_time}</span>
@@ -503,6 +598,17 @@ function App() {
           defaultValues={editorState.activity ?? undefined}
           onClose={closeEditor}
           error={formError}
+          returnFocusRef={dialogReturnFocusRef}
+        />
+      )}
+
+      {showOnboarding && (
+        <OnboardingDialog
+          onClose={() => void finishOnboarding()}
+          onOpenDiagnostics={() => {
+            void finishOnboarding();
+            navigate("/diagnostics");
+          }}
           returnFocusRef={dialogReturnFocusRef}
         />
       )}

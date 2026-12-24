@@ -67,4 +67,25 @@ export type ActiveSession = {
     activity: Activity;
     started_at: number;
     ends_at: number;
+    paused_at: number | null;
+    paused_until: number | null;
+};
+
+export type SessionViolation = {
+    name: string;
+    path?: string | null;
+    title?: string | null;
+    process_identity?: ProcessIdentity | null;
+    closed_at: number;
+};
+
+export type SessionHistoryEntry = {
+    session_id: string;
+    activity_id: number;
+    activity_name: string;
+    started_at: number;
+    ended_at: number;
+    planned_end_at: number;
+    completed: boolean;
+    violations: SessionViolation[];
 };

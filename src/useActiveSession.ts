@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type {
   ActiveSession,
   Activity,
@@ -29,22 +29,31 @@ export function useActiveSession() {
   const [closedApps, setClosedApps] = useState<ClosedApp[]>([]);
   const [pendingClosures, setPendingClosures] = useState<PendingClosure[]>([]);
   const [isStarting, setIsStarting] = useState(false);
+  const [isUpdatingSession, setIsUpdatingSession] = useState(false);
   const sessionRevisionRef = useRef(0);
+  const updateRequestRef = useRef(0);
 
   useEffect(() => {
     let cancelled = false;
-    const revision = sessionRevisionRef.current;
-    invoke<ActiveSession | null>("get_active_session")
-      .then((session) => {
-        if (!cancelled && sessionRevisionRef.current === revision) {
-          setActiveSession(session);
-        }
-      })
-      .catch((error: unknown) => {
-        if (!cancelled && sessionRevisionRef.current === revision) {
-          setSessionError(String(error));
-        }
-      });
+    const loadSession = () => {
+      const revision = sessionRevisionRef.current;
+      invoke<ActiveSession | null>("get_active_session")
+        .then((session) => {
+          if (cancelled || sessionRevisionRef.current !== revision) return;
+          setActiveSession((current) => {
+            if (session === null || current === null || current.session_id !== session.session_id) {
+              // Session ended, was replaced, or started elsewhere: never carry
+              // an outstanding end confirmation over to a different session.
+              setIsConfirmingEnd(false);
+            }
+            return session;
+          });
+        })
+        .catch(() => {
+          // Keep the current view; the next poll or user action retries.
+        });
+    };
+    loadSession();
     invoke<boolean>("enforcement_supported")
       .then((supported) => {
         if (!cancelled) setEnforcementSupported(supported);
@@ -70,7 +79,12 @@ export function useActiveSession() {
     };
     loadHealth();
     const timer = window.setInterval(() => setClock(Date.now()), 1000);
-    const healthTimer = window.setInterval(loadHealth, 2000);
+    const healthTimer = window.setInterval(() => {
+      loadHealth();
+      // Pick up session changes made from the tray or another window
+      // (auto-resumed breaks, extensions, pause toggles, expiry).
+      loadSession();
+    }, 2000);
     return () => {
       cancelled = true;
       window.clearInterval(timer);
@@ -78,13 +92,20 @@ export function useActiveSession() {
     };
   }, []);
 
+  const nowSeconds = Math.floor(clock / 1000);
   const remainingSeconds = activeSession
-    ? Math.max(0, activeSession.ends_at - Math.floor(clock / 1000))
+    ? activeSession.paused_at !== null
+      ? Math.max(0, activeSession.ends_at - activeSession.paused_at)
+      : Math.max(0, activeSession.ends_at - nowSeconds)
     : 0;
+  const breakRemainingSeconds =
+    activeSession?.paused_until != null
+      ? Math.max(0, activeSession.paused_until - nowSeconds)
+      : null;
   const remainingTime = `${Math.floor(remainingSeconds / 60)}:${String(remainingSeconds % 60).padStart(2, "0")}`;
 
   useEffect(() => {
-    if (!activeSession || remainingSeconds !== 0) return;
+    if (!activeSession || activeSession.paused_at !== null || remainingSeconds !== 0) return;
     let cancelled = false;
     let retryTimer: number | undefined;
     const refresh = () => {
@@ -115,6 +136,8 @@ export function useActiveSession() {
 
   const startSession = async (activity: Activity): Promise<boolean> => {
     const revision = ++sessionRevisionRef.current;
+    updateRequestRef.current += 1;
+    setIsUpdatingSession(false);
     setSessionError(null);
     setIsStarting(true);
     try {
@@ -150,9 +173,11 @@ export function useActiveSession() {
   };
 
   const endSession = async () => {
-    if (!activeSession) return;
-    const attemptedSessionId = activeSession.session_id;
+    const attemptedSessionId = activeSession?.session_id;
     const revision = ++sessionRevisionRef.current;
+    updateRequestRef.current += 1;
+    setIsUpdatingSession(false);
+    if (!attemptedSessionId) return;
     setSessionError(null);
     try {
       await invoke("end_session", { sessionId: attemptedSessionId });
@@ -179,6 +204,67 @@ export function useActiveSession() {
       }
     }
   };
+
+  const runSessionAction = async (
+    command: "pause_session" | "resume_session" | "extend_session",
+    args: { breakMinutes?: number | null; minutes?: number },
+  ) => {
+    if (!activeSession) return;
+    const attemptedSessionId = activeSession.session_id;
+    const revision = ++sessionRevisionRef.current;
+    const updateToken = ++updateRequestRef.current;
+    setSessionError(null);
+    setIsUpdatingSession(true);
+    try {
+      const session = await invoke<ActiveSession>(command, {
+        sessionId: attemptedSessionId,
+        ...args,
+      });
+      if (sessionRevisionRef.current === revision) {
+        setActiveSession(session);
+        setIsConfirmingEnd(false);
+      }
+    } catch (error) {
+      // Adopt the actual session state; a stale pause/extend must not hide
+      // that the session ended or was replaced elsewhere.
+      try {
+        const current = await invoke<ActiveSession | null>("get_active_session");
+        if (sessionRevisionRef.current !== revision) return;
+        if (!current || current.session_id !== attemptedSessionId) {
+          setActiveSession(current);
+          setIsConfirmingEnd(false);
+          return;
+        }
+        setActiveSession(current);
+        setSessionError(String(error));
+      } catch {
+        if (sessionRevisionRef.current === revision) {
+          setSessionError(String(error));
+        }
+      }
+    } finally {
+      if (updateRequestRef.current === updateToken) {
+        setIsUpdatingSession(false);
+      }
+    }
+  };
+
+  const pauseSession = useCallback(
+    (breakMinutes?: number) =>
+      runSessionAction("pause_session", { breakMinutes: breakMinutes ?? null }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [activeSession],
+  );
+  const resumeSession = useCallback(
+    () => runSessionAction("resume_session", {}),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [activeSession],
+  );
+  const extendSession = useCallback(
+    (minutes: number) => runSessionAction("extend_session", { minutes }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [activeSession],
+  );
 
   // While no session is active, poll the retained recovery list: the
   // monitor may publish it after the UI noticed the session ended, and
@@ -241,13 +327,18 @@ export function useActiveSession() {
     enforcementError,
     remainingSeconds,
     remainingTime,
+    breakRemainingSeconds,
     sessionError,
     isStarting,
+    isUpdatingSession,
     closedApps,
     pendingClosures,
     reopenClosedApps,
     dismissClosedApps,
     startSession,
     endSession,
+    pauseSession,
+    resumeSession,
+    extendSession,
   };
 }

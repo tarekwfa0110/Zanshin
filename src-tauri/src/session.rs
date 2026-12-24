@@ -15,6 +15,44 @@ pub struct ActiveSession {
     pub activity: Activity,
     pub started_at: u64,
     pub ends_at: u64,
+    /// Unix timestamp when the user paused the session. While set, the
+    /// remaining time is frozen at `ends_at - paused_at` and enforcement is
+    /// suspended.
+    #[serde(default)]
+    pub paused_at: Option<u64>,
+    /// Optional end of a timed break; the session resumes automatically
+    /// once this timestamp passes.
+    #[serde(default)]
+    pub paused_until: Option<u64>,
+}
+
+impl ActiveSession {
+    pub fn is_paused(&self) -> bool {
+        self.paused_at.is_some()
+    }
+
+    /// True when the running session has reached its end time. Paused
+    /// sessions never expire until they are resumed.
+    pub fn is_expired_at(&self, now: u64) -> bool {
+        !self.is_paused() && self.ends_at <= now
+    }
+
+    pub fn remaining_secs(&self, now: u64) -> u64 {
+        self.ends_at.saturating_sub(self.paused_at.unwrap_or(now))
+    }
+
+    /// Resume a paused session at `now`, shifting the end time by the time
+    /// spent paused so the frozen remaining time is preserved. Timed breaks
+    /// only extend the session through their scheduled end, so a delayed
+    /// resume does not silently lengthen the break.
+    pub fn resume_at(&mut self, now: u64) {
+        if let Some(paused_at) = self.paused_at.take() {
+            let resumed_at = self.paused_until.map_or(now, |until| now.min(until));
+            let paused_for = resumed_at.saturating_sub(paused_at);
+            self.ends_at = self.ends_at.saturating_add(paused_for);
+        }
+        self.paused_until = None;
+    }
 }
 
 pub fn new_session_id() -> String {
@@ -74,8 +112,9 @@ pub struct ClosedApp {
     pub process_identity: Option<ProcessIdentity>,
 }
 
-/// Grace period between the graceful close request and the force kill,
-/// and how many seconds before the kill the UI starts warning.
+/// Default grace period between the graceful close request and the force
+/// kill, and how many seconds before the kill the UI starts warning.
+#[cfg(test)]
 pub(crate) const CLOSE_GRACE_SECS: u64 = 5;
 pub(crate) const CLOSE_WARNING_SECS: u64 = 5;
 
@@ -89,6 +128,10 @@ pub struct PendingClose {
     pub title: Option<String>,
     pub placement: Option<WindowPlacement>,
     pub kill_sent: bool,
+    /// Grace period captured when the close request was sent. Settings may
+    /// change while the grace period is counting down; the timer already
+    /// promised to the app must not move mid-countdown.
+    pub grace: Duration,
 }
 
 /// A visible, windowed process as seen by the enforcement scan.
@@ -191,36 +234,32 @@ impl EnforcementRunner for Win32Runner {
 }
 
 /// Confirm exits for the given pending identities in one runner pass:
-/// gone instances are removed from `pending` and recorded in `closed`;
-/// instances still alive stay pending and are not recorded. Returns how
-/// many exits were confirmed.
+/// gone instances are removed from `pending` and returned as they are, before
+/// any executable-level deduplication, so callers can record every process
+/// violation while still deduplicating the reopen list. Instances still alive
+/// stay pending and are not returned.
 pub fn confirm_pending_exits(
     pending: &mut PendingProcesses,
-    closed_apps: &mut Vec<ClosedApp>,
     identities: &[(u32, i64)],
     runner: &mut dyn EnforcementRunner,
-) -> Result<usize, RunnerError> {
+) -> Result<Vec<ClosedApp>, RunnerError> {
     if identities.is_empty() {
-        return Ok(0);
+        return Ok(Vec::new());
     }
     let gone = runner.confirm_exits(identities)?;
-    let mut confirmed = 0;
+    let mut confirmed = Vec::new();
     for identity in gone {
         if let Some(close) = pending.remove(&identity) {
-            record_closed_app(
-                closed_apps,
-                ClosedApp {
-                    name: close.name,
-                    path: close.path,
-                    title: close.title,
-                    placement: close.placement,
-                    process_identity: Some(ProcessIdentity {
-                        pid: identity.0,
-                        created_at: identity.1,
-                    }),
-                },
-            );
-            confirmed += 1;
+            confirmed.push(ClosedApp {
+                name: close.name,
+                path: close.path,
+                title: close.title,
+                placement: close.placement,
+                process_identity: Some(ProcessIdentity {
+                    pid: identity.0,
+                    created_at: identity.1,
+                }),
+            });
         }
     }
     Ok(confirmed)
@@ -401,15 +440,31 @@ fn filter_enforceable_processes(
     processes: Vec<ScannedApp>,
     allowed_apps: &[String],
     exempt_browsers: bool,
+    extra_protected: &[String],
 ) -> Vec<ScannedApp> {
     use std::collections::HashSet;
-    let allowed: HashSet<String> = normalized_allowed_apps(allowed_apps).into_iter().collect();
+    let allowed: HashSet<String> = normalized_allowed_apps(allowed_apps)
+        .into_iter()
+        .map(|name| name.to_lowercase())
+        .collect();
+    let extra_protected: HashSet<String> = extra_protected
+        .iter()
+        .map(|name| {
+            let lower = name.trim().to_ascii_lowercase();
+            if lower.ends_with(".exe") {
+                lower
+            } else {
+                format!("{lower}.exe")
+            }
+        })
+        .collect();
     processes
         .into_iter()
         .filter(|app| {
             let name = app.name.to_lowercase();
             !allowed.contains(&name)
                 && !PROTECTED_PROCESS_NAMES.contains(&name.as_str())
+                && !extra_protected.contains(&name)
                 && !(exempt_browsers
                     && BROWSER_CARRIER_EXEMPTIONS.contains(&name.as_str())
                     && app.trusted_browser)
@@ -418,11 +473,15 @@ fn filter_enforceable_processes(
 }
 
 #[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
 pub fn enforce_allowed_apps(
     allowed_apps: &[String],
     exempt_browsers: bool,
+    grace: Duration,
+    extra_protected: &[String],
     pending: &mut PendingProcesses,
     closed_apps: &mut Vec<ClosedApp>,
+    confirmed_exits: &mut Vec<ClosedApp>,
     on_pending_change: &mut dyn FnMut(&PendingProcesses),
     runner: &mut dyn EnforcementRunner,
 ) -> Result<EnforcementOutcome, String> {
@@ -433,7 +492,8 @@ pub fn enforce_allowed_apps(
         Err(RunnerError::SessionInactive) => return Ok(EnforcementOutcome::SessionInactive),
         Err(RunnerError::Failed(message)) => return Err(message),
     };
-    let processes = filter_enforceable_processes(scanned, allowed_apps, exempt_browsers);
+    let processes =
+        filter_enforceable_processes(scanned, allowed_apps, exempt_browsers, extra_protected);
 
     let current: HashSet<(u32, i64)> = processes
         .iter()
@@ -448,9 +508,15 @@ pub fn enforce_allowed_apps(
         .filter(|identity| !current.contains(*identity))
         .copied()
         .collect();
-    match confirm_pending_exits(pending, closed_apps, &stale, runner) {
-        Ok(0) => {}
-        Ok(_) => on_pending_change(pending),
+    match confirm_pending_exits(pending, &stale, runner) {
+        Ok(confirmed) if confirmed.is_empty() => {}
+        Ok(confirmed) => {
+            for app in &confirmed {
+                record_closed_app(closed_apps, app.clone());
+            }
+            confirmed_exits.extend(confirmed);
+            on_pending_change(pending);
+        }
         Err(RunnerError::SessionInactive) => {
             return Ok(EnforcementOutcome::SessionInactive);
         }
@@ -477,6 +543,7 @@ pub fn enforce_allowed_apps(
                                 .filter(|title| !title.trim().is_empty()),
                             placement: outcome.placement,
                             kill_sent: false,
+                            grace,
                         });
                         changed = true;
                     }
@@ -489,7 +556,7 @@ pub fn enforce_allowed_apps(
             }
             std::collections::hash_map::Entry::Occupied(mut entry) => {
                 let due = !entry.get().kill_sent
-                    && entry.get().requested_at.elapsed() >= Duration::from_secs(CLOSE_GRACE_SECS);
+                    && entry.get().requested_at.elapsed() >= entry.get().grace;
                 if due {
                     // The same process instance is still a visible, disallowed
                     // desktop app after its grace period. The entry stays
@@ -519,11 +586,15 @@ pub fn enforce_allowed_apps(
 }
 
 #[cfg(not(windows))]
+#[allow(clippy::too_many_arguments)]
 pub fn enforce_allowed_apps(
     _allowed_apps: &[String],
     _exempt_browsers: bool,
+    _grace: Duration,
+    _extra_protected: &[String],
     _pending: &mut PendingProcesses,
     _closed_apps: &mut Vec<ClosedApp>,
+    _confirmed_exits: &mut Vec<ClosedApp>,
     _on_pending_change: &mut dyn FnMut(&PendingProcesses),
     _runner: &mut dyn EnforcementRunner,
 ) -> Result<EnforcementOutcome, String> {
@@ -641,6 +712,8 @@ mod tests {
             },
             started_at: 100,
             ends_at: 3700,
+            paused_at: None,
+            paused_until: None,
         };
 
         write_active_session(&path, Some(&session)).unwrap();
@@ -743,7 +816,7 @@ mod tests {
         let allowed = vec!["zed".to_string()];
 
         let names = |exempt: bool| -> Vec<String> {
-            filter_enforceable_processes(processes.clone(), &allowed, exempt)
+            filter_enforceable_processes(processes.clone(), &allowed, exempt, &[])
                 .into_iter()
                 .map(|app| app.name)
                 .collect()
@@ -754,6 +827,68 @@ mod tests {
             names(false),
             vec!["chrome.exe", "msedge.exe", "firefox.exe"]
         );
+        let with_extra = filter_enforceable_processes(
+            vec![
+                scanned_app(1, "zed.exe", false),
+                scanned_app(2, "obs64.exe", false),
+            ],
+            &[],
+            false,
+            &["OBS64.EXE".to_string()],
+        );
+        assert_eq!(with_extra.len(), 1);
+        assert_eq!(with_extra[0].name, "zed.exe");
+    }
+
+    #[test]
+    fn pause_freezes_remaining_time_and_resume_shifts_end() {
+        let mut session = ActiveSession {
+            session_id: "paused".into(),
+            activity: Activity {
+                id: 1,
+                name: "Study".into(),
+                typical_time: "09:00".into(),
+                duration_minutes: 60,
+                allowed_apps: vec![],
+                allowed_websites: vec![],
+            },
+            started_at: 1000,
+            ends_at: 4600,
+            paused_at: Some(1600),
+            paused_until: Some(1900),
+        };
+        assert!(session.is_paused());
+        assert!(!session.is_expired_at(10_000));
+        assert_eq!(session.remaining_secs(1700), 3000);
+        session.resume_at(1900);
+        assert_eq!(session.paused_at, None);
+        assert_eq!(session.paused_until, None);
+        assert_eq!(session.ends_at, 4900);
+        assert!(session.is_expired_at(4900));
+    }
+
+    #[test]
+    fn delayed_timed_break_resume_only_extends_through_scheduled_end() {
+        let mut session = ActiveSession {
+            session_id: "session-break".into(),
+            activity: Activity {
+                id: 9,
+                name: "Study".into(),
+                typical_time: "09:00".into(),
+                duration_minutes: 60,
+                allowed_apps: vec![],
+                allowed_websites: vec![],
+            },
+            started_at: 1000,
+            ends_at: 4600,
+            paused_at: Some(1600),
+            paused_until: Some(1900),
+        };
+        session.resume_at(10_000);
+        assert_eq!(session.paused_at, None);
+        assert_eq!(session.paused_until, None);
+        assert_eq!(session.ends_at, 4900);
+        assert!(session.is_expired_at(10_000));
     }
 
     #[test]
@@ -820,40 +955,42 @@ mod tests {
     }
 
     #[test]
-    fn confirm_pending_exits_records_only_confirmed_instances() {
+    fn confirm_pending_exits_returns_every_confirmed_instance() {
         let mut pending: PendingProcesses = HashMap::new();
-        pending.insert(
-            (123, 456),
-            super::PendingClose {
-                requested_at: Instant::now(),
-                name: "zed.exe".into(),
-                path: Some(r"C:\Apps\Zed.exe".into()),
-                title: Some("Zed".into()),
-                placement: None,
-                kill_sent: false,
-            },
-        );
-        let mut closed = Vec::new();
+        for identity in [(123, 456), (124, 457)] {
+            pending.insert(
+                identity,
+                super::PendingClose {
+                    requested_at: Instant::now(),
+                    name: "zed.exe".into(),
+                    path: Some(r"C:\Apps\Zed.exe".into()),
+                    title: Some("Zed".into()),
+                    placement: None,
+                    kill_sent: false,
+                    grace: Duration::from_secs(CLOSE_GRACE_SECS),
+                },
+            );
+        }
+        let identities = [(123, 456), (124, 457)];
         let mut runner = FakeRunner::new(Vec::new());
         runner.confirm_gone = false;
-        assert_eq!(
-            confirm_pending_exits(&mut pending, &mut closed, &[(123, 456)], &mut runner).unwrap(),
-            0
+        assert!(
+            confirm_pending_exits(&mut pending, &identities, &mut runner)
+                .unwrap()
+                .is_empty()
         );
-        assert_eq!(pending.len(), 1);
-        assert!(closed.is_empty());
+        assert_eq!(pending.len(), 2);
 
         runner.confirm_gone = true;
-        assert_eq!(
-            confirm_pending_exits(&mut pending, &mut closed, &[(123, 456)], &mut runner).unwrap(),
-            1
-        );
+        let confirmed = confirm_pending_exits(&mut pending, &identities, &mut runner).unwrap();
         assert!(pending.is_empty());
-        assert_eq!(closed.len(), 1);
-        assert_eq!(
-            closed[0].process_identity.map(|identity| identity.pid),
-            Some(123)
-        );
+        assert_eq!(confirmed.len(), 2);
+        let mut pids: Vec<u32> = confirmed
+            .iter()
+            .filter_map(|app| app.process_identity.map(|identity| identity.pid))
+            .collect();
+        pids.sort_unstable();
+        assert_eq!(pids, vec![123, 124]);
     }
 
     #[cfg(windows)]
@@ -863,6 +1000,7 @@ mod tests {
         let mut runner = FakeRunner::new(vec![vec![app], Vec::new()]);
         let mut pending: PendingProcesses = HashMap::new();
         let mut closed = Vec::new();
+        let mut confirmed = Vec::new();
         let mut on_change = |_pending: &PendingProcesses| {};
 
         // First pass only delivers the close request; nothing is recorded
@@ -870,13 +1008,17 @@ mod tests {
         enforce_allowed_apps(
             &[],
             false,
+            Duration::from_secs(CLOSE_GRACE_SECS),
+            &[],
             &mut pending,
             &mut closed,
+            &mut confirmed,
             &mut on_change,
             &mut runner,
         )
         .unwrap();
         assert!(closed.is_empty());
+        assert!(confirmed.is_empty());
         assert_eq!(pending.len(), 1);
 
         // Second pass: the process is gone from the scan and the exit
@@ -884,12 +1026,16 @@ mod tests {
         enforce_allowed_apps(
             &[],
             false,
+            Duration::from_secs(CLOSE_GRACE_SECS),
+            &[],
             &mut pending,
             &mut closed,
+            &mut confirmed,
             &mut on_change,
             &mut runner,
         )
         .unwrap();
+        assert_eq!(confirmed.len(), 1);
         assert_eq!(
             closed,
             vec![ClosedApp {
@@ -912,13 +1058,17 @@ mod tests {
         let mut runner = FakeRunner::new(vec![vec![app.clone()], vec![app.clone()]]);
         let mut pending: PendingProcesses = HashMap::new();
         let mut closed = Vec::new();
+        let mut confirmed = Vec::new();
         let mut on_change = |_pending: &PendingProcesses| {};
 
         enforce_allowed_apps(
             &[],
             false,
+            Duration::from_secs(CLOSE_GRACE_SECS),
+            &[],
             &mut pending,
             &mut closed,
+            &mut confirmed,
             &mut on_change,
             &mut runner,
         )
@@ -931,8 +1081,11 @@ mod tests {
         enforce_allowed_apps(
             &[],
             false,
+            Duration::from_secs(CLOSE_GRACE_SECS),
+            &[],
             &mut pending,
             &mut closed,
+            &mut confirmed,
             &mut on_change,
             &mut runner,
         )

@@ -2,16 +2,28 @@ import { useEffect, useRef } from "react";
 
 type SessionControlsProps = {
   isConfirmingEnd: boolean;
+  isPaused: boolean;
+  isBusy: boolean;
   onRequestEnd: () => void;
   onCancelEnd: () => void;
   onConfirmEnd: () => void;
+  onPause: () => void;
+  onBreak: () => void;
+  onResume: () => void;
+  onExtend: (minutes: number) => void;
 };
 
 export default function SessionControls({
   isConfirmingEnd,
+  isPaused,
+  isBusy,
   onRequestEnd,
   onCancelEnd,
   onConfirmEnd,
+  onPause,
+  onBreak,
+  onResume,
+  onExtend,
 }: SessionControlsProps) {
   const cancelButtonRef = useRef<HTMLButtonElement>(null);
   const endEarlyButtonRef = useRef<HTMLButtonElement>(null);
@@ -56,14 +68,63 @@ export default function SessionControls({
       )}
       <div className="session-buttons">
         {!isConfirmingEnd && (
-          <button
-            ref={endEarlyButtonRef}
-            type="button"
-            onClick={onRequestEnd}
-            className="btn"
-          >
-            End early
-          </button>
+          <>
+            {isPaused ? (
+              <button
+                type="button"
+                onClick={onResume}
+                disabled={isBusy}
+                className="btn"
+                title="Alt+P"
+              >
+                Resume
+              </button>
+            ) : (
+              <>
+                <button
+                  ref={endEarlyButtonRef}
+                  type="button"
+                  onClick={onRequestEnd}
+                  className="btn"
+                >
+                  End early
+                </button>
+                <button
+                  type="button"
+                  onClick={onPause}
+                  disabled={isBusy}
+                  className="textlink"
+                  title="Alt+P"
+                >
+                  Pause
+                </button>
+                <button
+                  type="button"
+                  onClick={onBreak}
+                  disabled={isBusy}
+                  className="textlink"
+                >
+                  5-min break
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onExtend(10)}
+                  disabled={isBusy}
+                  className="textlink"
+                >
+                  +10 min
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onExtend(25)}
+                  disabled={isBusy}
+                  className="textlink"
+                >
+                  +25 min
+                </button>
+              </>
+            )}
+          </>
         )}
         <button type="button" onClick={onConfirmEnd} className="textlink danger">
           Emergency exit

@@ -1,14 +1,21 @@
 import { Link } from "react-router-dom";
 
+export type TopBarPage = "today" | "activities" | "stats" | "settings" | "diagnostics";
+
 type TopBarProps = {
-  page: "today" | "activities";
+  page: TopBarPage;
   sessionActive: boolean;
 };
 
-export default function TopBar({ page, sessionActive }: TopBarProps) {
-  const todayCurrent = page === "today" && !sessionActive;
-  const activitiesCurrent = page === "activities";
+const LINKS: { page: TopBarPage; to: string; label: string; shortcut: string }[] = [
+  { page: "today", to: "/", label: "Today", shortcut: "Alt+1" },
+  { page: "activities", to: "/all-activities", label: "Activities", shortcut: "Alt+2" },
+  { page: "stats", to: "/stats", label: "History", shortcut: "Alt+3" },
+  { page: "settings", to: "/settings", label: "Settings", shortcut: "Alt+4" },
+  { page: "diagnostics", to: "/diagnostics", label: "Diagnostics", shortcut: "Alt+5" },
+];
 
+export default function TopBar({ page, sessionActive }: TopBarProps) {
   return (
     <header className="top">
       <Link className="brand" to="/" aria-label="Zanshin home">
@@ -18,20 +25,21 @@ export default function TopBar({ page, sessionActive }: TopBarProps) {
         <b>Zanshin</b>
       </Link>
       <nav aria-label="Primary">
-        <Link
-          to="/"
-          className={todayCurrent ? "on" : undefined}
-          aria-current={todayCurrent ? "page" : undefined}
-        >
-          Today
-        </Link>
-        <Link
-          to="/all-activities"
-          className={activitiesCurrent ? "on" : undefined}
-          aria-current={activitiesCurrent ? "page" : undefined}
-        >
-          Activities
-        </Link>
+        {LINKS.map((link) => {
+          const current =
+            link.page === page && !(link.page === "today" && sessionActive);
+          return (
+            <Link
+              key={link.page}
+              to={link.to}
+              title={link.shortcut}
+              className={current ? "on" : undefined}
+              aria-current={current ? "page" : undefined}
+            >
+              {link.label}
+            </Link>
+          );
+        })}
       </nav>
       <div className="who" aria-hidden="true">
         <b>T</b>

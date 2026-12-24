@@ -16,6 +16,8 @@ struct Request {
 struct StoredSession {
     session_id: String,
     ends_at: u64,
+    #[serde(default)]
+    paused_at: Option<u64>,
     activity: StoredActivity,
 }
 
@@ -78,6 +80,21 @@ fn verify_extension_registered(id: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Best-effort heartbeat so the desktop app can show that the extension has
+/// connected. Never fails the request if the file cannot be written.
+fn record_connection(extension_id: &str) {
+    let Ok(dir) = native_host_dir() else {
+        return;
+    };
+    let payload = serde_json::json!({
+        "extension_id": extension_id,
+        "last_seen": now_unix(),
+    });
+    if let Ok(bytes) = serde_json::to_vec_pretty(&payload) {
+        let _ = std::fs::write(dir.join("last_connection.json"), bytes);
+    }
+}
+
 fn verify_extension_origin() -> Result<String, String> {
     let id = extension_id_from_origin()?;
     verify_extension_registered(&id)?;
@@ -109,7 +126,7 @@ fn read_session_state() -> Response {
         Err(error) => return error_response(format!("Zanshin session data is invalid: {error}")),
     };
 
-    if session.ends_at <= now_unix() {
+    if session.paused_at.is_some() || session.ends_at <= now_unix() {
         return inactive_response();
     }
 
@@ -161,12 +178,18 @@ fn write_response(writer: &mut impl Write, response: &Response) -> io::Result<()
 
 fn run() -> Result<(), String> {
     let extension_id = verify_extension_origin()?;
+    record_connection(&extension_id);
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut reader = stdin.lock();
     let mut writer = stdout.lock();
+    let mut last_heartbeat = std::time::Instant::now();
 
     loop {
+        if last_heartbeat.elapsed() >= std::time::Duration::from_secs(10) {
+            record_connection(&extension_id);
+            last_heartbeat = std::time::Instant::now();
+        }
         let mut length = [0_u8; 4];
         match reader.read_exact(&mut length) {
             Ok(()) => {}

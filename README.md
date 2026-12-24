@@ -7,7 +7,7 @@ Built with [Tauri 2](https://tauri.app/) (Rust), React 19, TypeScript, Vite and 
 ## Prerequisites
 
 - Windows 10/11
-- Node.js 22+
+- Node.js 22.6+ (the recommender tests use `--experimental-strip-types`)
 - Rust toolchain (stable) and Cargo
 - Tauri system dependencies for your OS (see the [Tauri prerequisites guide](https://tauri.app/start/prerequisites/))
 
@@ -52,6 +52,7 @@ cargo test --manifest-path src-tauri/Cargo.toml --all-targets
 cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
 npm run build
 npm run test:extension
+npm run test:recommender
 ```
 
 Pull requests and pushes to `main` run these checks plus a Windows Tauri application build. See [Windows release checklist](docs/release-checklist.md) for the manual integration checks that CI cannot perform.
@@ -103,9 +104,21 @@ The native host accepts only a read-only `get_state` request, validates the call
 
 The activity editor suggests allowed apps and websites while still accepting free-text entry. App suggestions come from running windowed processes, the Windows Uninstall registry keys and App Paths, and Start Menu shortcuts, deduplicated by executable name and grouped by source. Website suggestions come from domains already used by activities, a small bundled list of study/work sites, and optionally browser bookmarks. Bookmarks are read-only and only loaded after ticking the opt-in checkbox; Chrome, Edge, and Firefox bookmark files are read locally via a temporary SQLite copy for Firefox, and only domains and titles are shown. Nothing is uploaded.
 
+## Session history and recommendations
+
+Finished sessions are recorded in `session_history.json` inside the app data directory (start/end time, planned end, whether the session completed, and apps closed by enforcement). The home page ranks the top three activities with a transparent weighted score: time-of-day fit (Gaussian around the activity's typical time), fit with the time remaining today, recent history (recency, frequency, completion rate), and category variety. Each card shows the main reason for its ranking as a chip, and the activity that just finished is skipped unless it is the only one. Run `npm run test:recommender` to execute the scorer unit tests.
+
+## Tray, notifications, and session controls
+
+Zanshin stays in the system tray when its window is closed (choose **Quit Zanshin** from the tray menu to exit). The tray tooltip shows the remaining time or paused state, and the menu can show the window, pause or resume, and end the session. Closing the window only hides it; a single running instance is enforced so a second launch focuses the existing window. Optional launch at sign-in starts minimized to the tray (`--hidden`).
+
+During a session you can pause (freezing remaining time and suspending app enforcement), take a 5-minute break that resumes automatically, or extend by 10 or 25 minutes. Ending a paused session is recorded as ended early, never completed. Keyboard shortcuts: `Alt+1`..`Alt+5` switch between Today, Activities, History, Settings, and Diagnostics; `Alt+P` pauses or resumes an active session.
+
+Settings (stored in `settings.json` next to the other data files) control the grace period, extra protected apps, the browser carrier exemption, automatic reopening of apps closed during a session, each notification type, and autostart. The first launch shows a browser-guard onboarding dialog; it and the Diagnostics page report native-host and browser registration status, the last extension connection, enforcement health, and recent enforcement actions. The History page summarizes focus time, completion, and apps closed per activity. Windows notifications are sent from Rust so they also appear while the window is hidden in the tray.
+
 ## Data storage
 
-Activities are stored in `activities.json` inside the app data directory. Writes are atomic (temp file + rename) and validated on add/update. Delete is immediate; there is no undo.
+Activities are stored in `activities.json`, finished sessions in `session_history.json`, settings in `settings.json`, and closed-app recovery entries in `closed_apps.json` inside the app data directory. Writes are atomic (temp file + rename), cross-process store/recovery locks serialize the monitor and windows, and activity input is validated on add/update. Delete is immediate; there is no undo.
 
 ## Recommended IDE setup
 

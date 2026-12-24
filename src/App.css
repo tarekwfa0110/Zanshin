@@ -393,3 +393,10 @@ button.chip-button:hover { border-color: var(--vermilion); color: var(--vermilio
   .timer { font-size: 46px; }
   .actions .actions-start { margin-right: 0; }
 }
+
+  .scroll .reason {
+    display: inline-block; align-self: flex-start; margin: 0 0 10px;
+    padding: 3px 10px 4px; border: 1px solid var(--line); border-radius: 2px;
+    background: rgba(255, 253, 247, .55); font: 500 10px var(--sans);
+    letter-spacing: .12em; text-transform: uppercase; color: var(--muted);
+  }

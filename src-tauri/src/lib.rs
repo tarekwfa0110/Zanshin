@@ -1,6 +1,10 @@
 mod activity;
 mod discovery;
+mod history;
+mod integration;
+mod notify;
 mod session;
+mod settings;
 #[cfg(windows)]
 mod win32;
 use activity::{Activity, ActivityInput};
@@ -44,24 +48,55 @@ struct EnforcementHealth {
     error: Option<String>,
 }
 
+#[derive(Default)]
+struct SessionViolationsState(Mutex<SessionViolations>);
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct RetainedViolations {
+    session_id: String,
+    violations: Vec<history::SessionViolation>,
+}
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct SessionViolations {
+    #[serde(default)]
+    session_id: Option<String>,
+    #[serde(default)]
+    violations: Vec<history::SessionViolation>,
+    /// Violation batches whose history merge failed (for example because a
+    /// file write failed). Retried while holding the store lock and never
+    /// overwritten by a successor session.
+    #[serde(default)]
+    retained: Vec<RetainedViolations>,
+}
+
+#[derive(Default)]
+struct QuitRequested(AtomicBool);
+
+struct TrayMenuState {
+    pause: tauri::menu::MenuItem<tauri::Wry>,
+    end: tauri::menu::MenuItem<tauri::Wry>,
+}
+
 use fs2::FileExt;
 use session::{
     enforce_allowed_apps, new_session_id, read_active_session, unix_now, write_active_session,
     ActiveSession, ClosedApp, EnforcementOutcome, EnforcementRunner, ProcessIdentity,
     ReadActiveSessionError, RunnerError, ScannedApp, Win32Runner,
 };
-use std::{collections::HashMap, time::Duration};
+use std::collections::HashMap;
 use std::{
     fs::{self, File, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Mutex,
     },
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Manager, State, WindowEvent};
+use tauri_plugin_autostart::ManagerExt;
 
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -75,6 +110,31 @@ fn app_data_dir(app: &AppHandle) -> Result<PathBuf, String> {
         .map_err(|err| format!("Failed to create app data directory: {err}"))?;
 
     Ok(path)
+}
+
+fn settings_file(app: &AppHandle) -> Result<PathBuf, String> {
+    Ok(app_data_dir(app)?.join("settings.json"))
+}
+
+fn load_settings_locked(app: &AppHandle) -> settings::Settings {
+    match settings_file(app).and_then(|path| settings::load_from_path(&path)) {
+        Ok(settings) => settings,
+        Err(error) => {
+            eprintln!("Could not read settings.json, using defaults: {error}");
+            settings::Settings::default()
+        }
+    }
+}
+
+fn notify_expiry_if_enabled(app: &AppHandle, activity_name: &str) {
+    let settings = load_settings_locked(app);
+    if settings.notify_expiry {
+        notify::notify(
+            app,
+            "Focus session complete",
+            &format!("{activity_name} has ended. Apps Zanshin closed are ready to reopen."),
+        );
+    }
 }
 
 fn activities_file(app: &AppHandle) -> Result<PathBuf, String> {
@@ -187,6 +247,313 @@ fn read_last_id(app: &AppHandle) -> Result<i32, String> {
 fn write_last_id(app: &AppHandle, id: i32) -> Result<(), String> {
     let path = last_id_file(app)?;
     write_atomically(&path, id.to_string().as_bytes())
+}
+
+fn history_file(app: &AppHandle) -> Result<PathBuf, String> {
+    Ok(app_data_dir(app)?.join("session_history.json"))
+}
+
+fn read_history_entries(app: &AppHandle) -> Result<Vec<history::SessionHistoryEntry>, String> {
+    let path = history_file(app)?;
+    match fs::read_to_string(&path) {
+        Ok(contents) => serde_json::from_str(&contents)
+            .map_err(|error| format!("session_history.json contains invalid data: {error}")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(format!("Failed to read session_history.json: {error}")),
+    }
+}
+
+fn write_history_entries(
+    app: &AppHandle,
+    entries: &[history::SessionHistoryEntry],
+) -> Result<(), String> {
+    let path = history_file(app)?;
+    let bytes = serde_json::to_vec_pretty(entries)
+        .map_err(|error| format!("Failed to serialize session history: {error}"))?;
+    write_atomically(&path, &bytes)
+}
+
+fn session_violations_file(app: &AppHandle) -> Result<PathBuf, String> {
+    Ok(app_data_dir(app)?.join("session_violations.json"))
+}
+
+/// Restore violations confirmed during an active session before tracking
+/// resumes after an app restart. Missing files are normal; read/parse
+/// failures are logged and leave the tracker empty so later writes can
+/// recover.
+fn restore_session_violations(app: &AppHandle) {
+    let result = (|| -> Result<Option<SessionViolations>, String> {
+        let path = session_violations_file(app)?;
+        match fs::read_to_string(&path) {
+            Ok(contents) => serde_json::from_str(&contents)
+                .map(Some)
+                .map_err(|error| format!("session_violations.json contains invalid data: {error}")),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(format!("Failed to read session_violations.json: {error}")),
+        }
+    })();
+    match result {
+        Ok(Some(restored)) => match app.state::<SessionViolationsState>().0.lock() {
+            Ok(mut tracker) => *tracker = restored,
+            Err(_) => eprintln!("Could not restore session violations: state is unavailable."),
+        },
+        Ok(None) => {}
+        Err(error) => eprintln!("Could not restore session violations: {error}"),
+    }
+}
+
+/// Persist the tracker's pending violation batches. Caller holds the store
+/// lock. With nothing pending the file is removed so no stale violations are
+/// restored after the session history is durable.
+fn persist_session_violations_locked(
+    app: &AppHandle,
+    tracker: &SessionViolations,
+) -> Result<(), String> {
+    let path = session_violations_file(app)?;
+    if tracker.violations.is_empty() && tracker.retained.is_empty() {
+        return match fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(format!("Failed to clear session_violations.json: {error}")),
+        };
+    }
+    let bytes = serde_json::to_vec_pretty(tracker)
+        .map_err(|error| format!("Failed to serialize pending session violations: {error}"))?;
+    write_atomically(&path, &bytes)
+}
+
+/// Start tracking violations for a newly observed active session. A restored
+/// snapshot for the same session is kept in place; violations from a
+/// previous session are merged into history or moved to the retained list
+/// instead of being overwritten. Caller holds the store lock.
+fn begin_session_violations_locked(app: &AppHandle, session_id: &str) -> Result<(), String> {
+    let state = app.state::<SessionViolationsState>();
+    let mut tracker = state
+        .0
+        .lock()
+        .map_err(|_| "Session violations state is unavailable.".to_string())?;
+    let mut changed = false;
+    if tracker.session_id.as_deref() != Some(session_id) {
+        changed = true;
+        if let Some(previous_id) = tracker.session_id.take() {
+            let violations = std::mem::take(&mut tracker.violations);
+            if !violations.is_empty() {
+                match merge_violations_into_history_locked(app, &previous_id, &violations) {
+                    Ok(true) => {}
+                    Ok(false) => tracker.retained.push(RetainedViolations {
+                        session_id: previous_id,
+                        violations,
+                    }),
+                    Err(error) => {
+                        eprintln!("Could not update session history: {error}");
+                        tracker.retained.push(RetainedViolations {
+                            session_id: previous_id,
+                            violations,
+                        });
+                    }
+                }
+            }
+        } else {
+            tracker.violations.clear();
+        }
+        tracker.session_id = Some(session_id.to_string());
+    }
+    if flush_retained_violations_while_locked(app, &mut tracker) {
+        changed = true;
+    }
+    if changed {
+        persist_session_violations_locked(app, &tracker)?;
+    }
+    Ok(())
+}
+
+/// Record newly confirmed closures against the session currently tracked.
+/// Caller holds the store lock.
+fn capture_closed_app_violations_locked(
+    app: &AppHandle,
+    closed: &[ClosedApp],
+) -> Result<(), String> {
+    if closed.is_empty() {
+        return Ok(());
+    }
+    let now = unix_now();
+    let incoming: Vec<history::SessionViolation> = closed
+        .iter()
+        .map(|app| history::SessionViolation {
+            name: app.name.clone(),
+            path: app.path.clone(),
+            title: app.title.clone(),
+            process_identity: app.process_identity,
+            closed_at: now,
+        })
+        .collect();
+    let state = app.state::<SessionViolationsState>();
+    let mut tracker = state
+        .0
+        .lock()
+        .map_err(|_| "Session violations state is unavailable.".to_string())?;
+    if tracker.session_id.is_none() {
+        return Ok(());
+    }
+    history::merge_violations(&mut tracker.violations, incoming);
+    persist_session_violations_locked(app, &tracker)
+}
+
+/// Record newly confirmed closures, taking the store lock for callers that do
+/// not already hold it.
+fn capture_closed_app_violations(app: &AppHandle, closed: &[ClosedApp]) -> Result<(), String> {
+    if closed.is_empty() {
+        return Ok(());
+    }
+    let _store_lock = acquire_store_lock(app)?;
+    capture_closed_app_violations_locked(app, closed)
+}
+
+/// Record (or update) a finished session. Caller holds the store lock.
+/// Returns an error when the history cannot be persisted so callers keep the
+/// active session file and can retry instead of silently losing the record.
+/// The violation snapshot, history write, and tracker cleanup happen under
+/// one tracker guard so closures captured concurrently are never discarded
+/// without being written.
+fn record_session_history_locked(
+    app: &AppHandle,
+    session: &ActiveSession,
+    ended_at: u64,
+    completed: bool,
+) -> Result<(), String> {
+    let violations_state = app.state::<SessionViolationsState>();
+    let mut tracker = violations_state
+        .0
+        .lock()
+        .map_err(|_| "Session violations state is unavailable.".to_string())?;
+    let violations = if tracker.session_id.as_deref() == Some(session.session_id.as_str()) {
+        tracker.violations.clone()
+    } else {
+        Vec::new()
+    };
+    let entry = history::SessionHistoryEntry {
+        session_id: session.session_id.clone(),
+        activity_id: session.activity.id,
+        activity_name: session.activity.name.clone(),
+        started_at: session.started_at,
+        ended_at: ended_at.max(session.started_at),
+        planned_end_at: session.ends_at,
+        completed,
+        violations,
+    };
+    let mut entries = read_history_entries(app)?;
+    history::upsert_entry(&mut entries, entry);
+    write_history_entries(app, &entries)?;
+    if tracker.session_id.as_deref() == Some(session.session_id.as_str()) {
+        tracker.violations.clear();
+        persist_session_violations_locked(app, &tracker)?;
+    }
+    Ok(())
+}
+
+/// Merge violations into an existing history entry. Returns `Ok(false)` when
+/// no entry for the session exists yet (so the caller retains the batch).
+/// Caller holds the store lock.
+fn merge_violations_into_history_locked(
+    app: &AppHandle,
+    session_id: &str,
+    violations: &[history::SessionViolation],
+) -> Result<bool, String> {
+    if violations.is_empty() {
+        return Ok(true);
+    }
+    let mut entries = read_history_entries(app)?;
+    let Some(entry) = entries
+        .iter_mut()
+        .find(|entry| entry.session_id == session_id)
+    else {
+        return Ok(false);
+    };
+    history::merge_violations(&mut entry.violations, violations.to_vec());
+    write_history_entries(app, &entries)?;
+    Ok(true)
+}
+
+/// Flush remaining violations for the previously tracked session, retaining
+/// any batch whose merge fails so a successor session cannot overwrite it.
+/// Caller holds the store lock.
+fn merge_and_clear_previous_session_violations_locked(app: &AppHandle) {
+    let state = app.state::<SessionViolationsState>();
+    let Ok(mut tracker) = state.0.lock() else {
+        return;
+    };
+    let mut changed = false;
+    if let Some(previous_id) = tracker.session_id.take() {
+        changed = true;
+        let violations = std::mem::take(&mut tracker.violations);
+        if !violations.is_empty() {
+            match merge_violations_into_history_locked(app, &previous_id, &violations) {
+                Ok(true) => {}
+                Ok(false) => {
+                    tracker.retained.push(RetainedViolations {
+                        session_id: previous_id,
+                        violations,
+                    });
+                }
+                Err(error) => {
+                    eprintln!("Could not update session history: {error}");
+                    tracker.retained.push(RetainedViolations {
+                        session_id: previous_id,
+                        violations,
+                    });
+                }
+            }
+        }
+    }
+    if flush_retained_violations_while_locked(app, &mut tracker) {
+        changed = true;
+    }
+    if changed {
+        if let Err(error) = persist_session_violations_locked(app, &tracker) {
+            eprintln!("Could not save pending session violations: {error}");
+        }
+    }
+}
+
+/// Retry batches whose history merge failed earlier. Caller holds the store
+/// lock and the tracker guard. Batches are only dropped after a successful
+/// write. Returns whether the retained list changed.
+fn flush_retained_violations_while_locked(
+    app: &AppHandle,
+    tracker: &mut SessionViolations,
+) -> bool {
+    if tracker.retained.is_empty() {
+        return false;
+    }
+    let before = tracker.retained.len();
+    let retained = std::mem::take(&mut tracker.retained);
+    let mut failed = Vec::new();
+    for batch in retained {
+        match merge_violations_into_history_locked(app, &batch.session_id, &batch.violations) {
+            Ok(true) => {}
+            Ok(false) => failed.push(batch),
+            Err(error) => {
+                eprintln!("Could not update session history: {error}");
+                failed.push(batch);
+            }
+        }
+    }
+    let changed = failed.len() != before;
+    tracker.retained.extend(failed);
+    changed
+}
+
+/// Retry retained violation batches on ordinary store operations. Caller
+/// holds the store lock.
+fn flush_retained_violations_locked(app: &AppHandle) {
+    let state = app.state::<SessionViolationsState>();
+    if let Ok(mut tracker) = state.0.lock() {
+        if flush_retained_violations_while_locked(app, &mut tracker) {
+            if let Err(error) = persist_session_violations_locked(app, &tracker) {
+                eprintln!("Could not save pending session violations: {error}");
+            }
+        }
+    };
 }
 
 #[tauri::command]
@@ -335,6 +702,27 @@ async fn get_website_candidates(
 }
 
 #[tauri::command]
+fn get_session_history(
+    app: AppHandle,
+    session_lock: State<'_, FocusSessionLock>,
+) -> Result<Vec<history::SessionHistoryEntry>, String> {
+    let _guard = session_lock
+        .0
+        .lock()
+        .map_err(|_| "Session state is unavailable.".to_string())?;
+    let _store_lock = acquire_store_lock(&app)?;
+    flush_retained_violations_locked(&app);
+    let mut entries = read_history_entries(&app)?;
+    entries.sort_by(|first, second| {
+        second
+            .started_at
+            .cmp(&first.started_at)
+            .then_with(|| second.session_id.cmp(&first.session_id))
+    });
+    Ok(entries)
+}
+
+#[tauri::command]
 fn get_active_session(
     app: AppHandle,
     session_lock: State<'_, FocusSessionLock>,
@@ -344,14 +732,23 @@ fn get_active_session(
         .lock()
         .map_err(|_| "Session state is unavailable.".to_string())?;
     let _store_lock = acquire_store_lock(&app)?;
+    flush_retained_violations_locked(&app);
     let path = active_session_file(&app)?;
-    let session = read_active_session(&path).map_err(|error| error.to_string())?;
-    if session
-        .as_ref()
-        .is_some_and(|active| active.ends_at <= unix_now())
-    {
-        write_active_session(&path, None)?;
-        return Ok(None);
+    let mut session = read_active_session(&path).map_err(|error| error.to_string())?;
+    if let Some(active) = session.as_mut() {
+        let now = unix_now();
+        if active.is_paused() && active.paused_until.is_some_and(|until| until <= now) {
+            active.resume_at(now);
+            write_active_session(&path, Some(active))?;
+            update_tray(&app, Some(active));
+        }
+        if active.is_expired_at(unix_now()) {
+            record_session_history_locked(&app, active, active.ends_at, true)?;
+            write_active_session(&path, None)?;
+            notify_expiry_if_enabled(&app, &active.activity.name);
+            update_tray(&app, None);
+            return Ok(None);
+        }
     }
     Ok(session)
 }
@@ -372,13 +769,18 @@ fn start_session(
         .lock()
         .map_err(|_| "Activity storage is unavailable.".to_string())?;
     let _store_lock = acquire_store_lock(&app)?;
+    flush_retained_violations_locked(&app);
 
     let path = active_session_file(&app)?;
+    let now = unix_now();
     match read_active_session(&path) {
-        Ok(Some(active)) if active.ends_at > unix_now() => {
+        Ok(Some(active)) if active.is_paused() || !active.is_expired_at(now) => {
             return Err("A focus session is already active.".to_string());
         }
-        Ok(_) => {}
+        Ok(Some(expired)) => {
+            record_session_history_locked(&app, &expired, expired.ends_at, true)?;
+        }
+        Ok(None) => {}
         Err(ReadActiveSessionError::Invalid(error)) => {
             eprintln!("Ignoring invalid active session file: {error}");
         }
@@ -411,36 +813,236 @@ fn start_session(
         ends_at: started_at
             .checked_add(duration)
             .ok_or_else(|| "Session end time is out of range.".to_string())?,
+        paused_at: None,
+        paused_until: None,
     };
     write_active_session(&path, Some(&session))?;
+    update_tray(&app, Some(&session));
     Ok(session)
 }
 
+/// Finish the active session under the session and store locks: record its
+/// history (failing closed by keeping the active file when that fails),
+/// clear the session file, and update the tray. `completed` is derived from
+/// the session state, so ending a paused session is never marked completed.
+fn finish_active_session_locked(app: &AppHandle, active: &ActiveSession) -> Result<(), String> {
+    let now = unix_now();
+    let completed = active.is_expired_at(now);
+    let ended_at = if completed { active.ends_at } else { now };
+    record_session_history_locked(app, active, ended_at, completed)?;
+    let path = active_session_file(app)?;
+    write_active_session(&path, None)?;
+    if completed {
+        notify_expiry_if_enabled(app, &active.activity.name);
+    }
+    update_tray(app, None);
+    Ok(())
+}
+
+fn end_session_inner(app: &AppHandle, session_id: &str) -> Result<(), String> {
+    let session_lock = app.state::<FocusSessionLock>();
+    let _guard = session_lock
+        .0
+        .lock()
+        .map_err(|_| "Session state is unavailable.".to_string())?;
+    let _store_lock = acquire_store_lock(app)?;
+    flush_retained_violations_locked(app);
+    let path = active_session_file(app)?;
+
+    match read_active_session(&path) {
+        Ok(Some(active)) if active.session_id == session_id || active.is_expired_at(unix_now()) => {
+            finish_active_session_locked(app, &active)
+        }
+        Ok(Some(_)) => Err("The active focus session has changed.".to_string()),
+        Ok(None) => {
+            update_tray(app, None);
+            Ok(())
+        }
+        Err(ReadActiveSessionError::Invalid(error)) => {
+            eprintln!("Clearing invalid active session file: {error}");
+            write_active_session(&path, None)?;
+            update_tray(app, None);
+            Ok(())
+        }
+        Err(error) => Err(error.to_string()),
+    }
+}
+
 #[tauri::command]
-fn end_session(
+fn end_session(session_id: String, app: AppHandle) -> Result<(), String> {
+    end_session_inner(&app, &session_id)?;
+    spawn_auto_reopen(&app);
+    Ok(())
+}
+
+/// Pause an active session, freezing its remaining time and suspending
+/// enforcement. When `break_minutes` is set the session resumes automatically
+/// when the break ends.
+#[tauri::command]
+fn pause_session(
     session_id: String,
+    break_minutes: Option<u64>,
     app: AppHandle,
-    session_lock: State<'_, FocusSessionLock>,
-) -> Result<(), String> {
+) -> Result<ActiveSession, String> {
+    if let Some(minutes) = break_minutes {
+        if !(1..=60).contains(&minutes) {
+            return Err("Break length must be between 1 and 60 minutes.".to_string());
+        }
+    }
+    let session_lock = app.state::<FocusSessionLock>();
     let _guard = session_lock
         .0
         .lock()
         .map_err(|_| "Session state is unavailable.".to_string())?;
     let _store_lock = acquire_store_lock(&app)?;
+    flush_retained_violations_locked(&app);
     let path = active_session_file(&app)?;
-
-    match read_active_session(&path) {
-        Ok(Some(active)) if active.session_id == session_id || active.ends_at <= unix_now() => {
-            write_active_session(&path, None)
-        }
-        Ok(Some(_)) => Err("The active focus session has changed.".to_string()),
-        Ok(None) => Ok(()),
-        Err(ReadActiveSessionError::Invalid(error)) => {
-            eprintln!("Clearing invalid active session file: {error}");
-            write_active_session(&path, None)
-        }
-        Err(error) => Err(error.to_string()),
+    let mut active = read_active_session(&path)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "No active focus session.".to_string())?;
+    if active.session_id != session_id {
+        return Err("The active focus session has changed.".to_string());
     }
+    let now = unix_now();
+    if active.is_expired_at(now) {
+        finish_active_session_locked(&app, &active)?;
+        return Err("The focus session has ended.".to_string());
+    }
+    if active.is_paused() {
+        return Err("The focus session is already paused.".to_string());
+    }
+    active.paused_at = Some(now);
+    active.paused_until =
+        break_minutes.map(|minutes| now.saturating_add(minutes.saturating_mul(60)));
+    write_active_session(&path, Some(&active))?;
+    update_tray(&app, Some(&active));
+    Ok(active)
+}
+
+#[tauri::command]
+fn resume_session(session_id: String, app: AppHandle) -> Result<ActiveSession, String> {
+    let session_lock = app.state::<FocusSessionLock>();
+    let _guard = session_lock
+        .0
+        .lock()
+        .map_err(|_| "Session state is unavailable.".to_string())?;
+    let _store_lock = acquire_store_lock(&app)?;
+    flush_retained_violations_locked(&app);
+    let path = active_session_file(&app)?;
+    let mut active = read_active_session(&path)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "No active focus session.".to_string())?;
+    if active.session_id != session_id {
+        return Err("The active focus session has changed.".to_string());
+    }
+    if !active.is_paused() {
+        return Ok(active);
+    }
+    active.resume_at(unix_now());
+    write_active_session(&path, Some(&active))?;
+    update_tray(&app, Some(&active));
+    Ok(active)
+}
+
+#[tauri::command]
+fn extend_session(
+    session_id: String,
+    minutes: u64,
+    app: AppHandle,
+) -> Result<ActiveSession, String> {
+    if !(1..=240).contains(&minutes) {
+        return Err("Extension must be between 1 and 240 minutes.".to_string());
+    }
+    let session_lock = app.state::<FocusSessionLock>();
+    let _guard = session_lock
+        .0
+        .lock()
+        .map_err(|_| "Session state is unavailable.".to_string())?;
+    let _store_lock = acquire_store_lock(&app)?;
+    flush_retained_violations_locked(&app);
+    let path = active_session_file(&app)?;
+    let mut active = read_active_session(&path)
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "No active focus session.".to_string())?;
+    if active.session_id != session_id {
+        return Err("The active focus session has changed.".to_string());
+    }
+    if active.is_expired_at(unix_now()) {
+        finish_active_session_locked(&app, &active)?;
+        return Err("The focus session has ended.".to_string());
+    }
+    let extra = minutes
+        .checked_mul(60)
+        .ok_or_else(|| "Extension is too long.".to_string())?;
+    active.ends_at = active
+        .ends_at
+        .checked_add(extra)
+        .ok_or_else(|| "Session end time is out of range.".to_string())?;
+    write_active_session(&path, Some(&active))?;
+    update_tray(&app, Some(&active));
+    Ok(active)
+}
+
+#[tauri::command]
+fn get_settings(app: AppHandle) -> Result<settings::Settings, String> {
+    let _store_lock = acquire_store_lock(&app)?;
+    let path = settings_file(&app)?;
+    settings::load_from_path(&path)
+}
+
+#[tauri::command]
+fn update_settings(
+    settings: settings::Settings,
+    app: AppHandle,
+) -> Result<settings::Settings, String> {
+    let _store_lock = acquire_store_lock(&app)?;
+    let sanitized = settings.sanitized();
+    let path = settings_file(&app)?;
+    settings::save_to_path(&path, &sanitized)?;
+    Ok(sanitized)
+}
+
+#[tauri::command]
+fn get_autostart_enabled(app: AppHandle) -> Result<bool, String> {
+    app.autolaunch()
+        .is_enabled()
+        .map_err(|error| format!("Could not read autostart state: {error}"))
+}
+
+#[tauri::command]
+fn set_autostart_enabled(app: AppHandle, enabled: bool) -> Result<bool, String> {
+    let manager = app.autolaunch();
+    if enabled {
+        manager.enable()
+    } else {
+        manager.disable()
+    }
+    .map_err(|error| format!("Could not update autostart: {error}"))?;
+    manager
+        .is_enabled()
+        .map_err(|error| format!("Could not read autostart state: {error}"))
+}
+
+#[tauri::command]
+async fn get_integration_status() -> Result<integration::IntegrationStatus, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let current_exe = std::env::current_exe().ok();
+        integration::status(current_exe.as_deref())
+    })
+    .await
+    .map_err(|error| format!("Could not check browser guard status: {error}"))
+}
+
+#[tauri::command]
+async fn register_native_host(
+    extension_id: String,
+) -> Result<integration::IntegrationStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let current_exe = std::env::current_exe().ok();
+        integration::register_native_host(&extension_id, current_exe.as_deref())
+    })
+    .await
+    .map_err(|error| format!("Could not register native host: {error}"))?
 }
 
 #[tauri::command]
@@ -467,6 +1069,60 @@ fn set_enforcement_health(app: &AppHandle, health: EnforcementHealth) {
     };
 }
 
+fn format_remaining(seconds: u64) -> String {
+    let hours = seconds / 3600;
+    let minutes = (seconds % 3600) / 60;
+    let secs = seconds % 60;
+    if hours > 0 {
+        format!("{hours}:{minutes:02}:{secs:02}")
+    } else {
+        format!("{minutes}:{secs:02}")
+    }
+}
+
+fn show_main_window(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+}
+
+/// Keep the tray tooltip and menu labels in sync with the active session.
+/// Snapshot the state and dispatch the native tray updates to the main thread
+/// without blocking, so monitor/command threads never wait on the main thread
+/// while holding session or store locks.
+fn update_tray(app: &AppHandle, active: Option<&ActiveSession>) {
+    let now = unix_now();
+    let tooltip = match active {
+        None => "Zanshin - no active session".to_string(),
+        Some(session) if session.is_paused() => format!(
+            "Zanshin - paused ({} left)",
+            format_remaining(session.remaining_secs(now))
+        ),
+        Some(session) => format!(
+            "Zanshin - {} left",
+            format_remaining(session.remaining_secs(now))
+        ),
+    };
+    let paused = active.is_some_and(ActiveSession::is_paused);
+    let has_session = active.is_some();
+    let app = app.clone();
+    let _ = app.clone().run_on_main_thread(move || {
+        if let Some(tray) = app.tray_by_id("main-tray") {
+            let _ = tray.set_tooltip(Some(&tooltip));
+        }
+        let tray_state = app.state::<TrayMenuState>();
+        let _ = tray_state.pause.set_text(if paused {
+            "Resume session"
+        } else {
+            "Pause session"
+        });
+        let _ = tray_state.pause.set_enabled(has_session);
+        let _ = tray_state.end.set_enabled(has_session);
+    });
+}
+
 struct SessionEnforcementRunner<'a> {
     app: &'a AppHandle,
     session_id: &'a str,
@@ -489,7 +1145,10 @@ impl SessionEnforcementRunner<'_> {
                 RunnerError::Failed(format!("Could not read active session: {error}"))
             })?
             .ok_or(RunnerError::SessionInactive)?;
-        if active.session_id != self.session_id || active.ends_at <= unix_now() {
+        if active.session_id != self.session_id
+            || active.is_paused()
+            || active.is_expired_at(unix_now())
+        {
             return Err(RunnerError::SessionInactive);
         }
         Ok(store_lock)
@@ -526,18 +1185,25 @@ fn reconcile_pending_exits(
     _app: &AppHandle,
     pending: &mut session::PendingProcesses,
     closed: &mut Vec<ClosedApp>,
+    confirmed: &mut Vec<ClosedApp>,
 ) -> Result<(), String> {
     if pending.is_empty() {
         return Ok(());
     }
     let identities: Vec<(u32, i64)> = pending.keys().copied().collect();
     let mut runner = Win32Runner;
-    session::confirm_pending_exits(pending, closed, &identities, &mut runner)
-        .map(|_| ())
-        .map_err(|error| match error {
-            RunnerError::SessionInactive => "Process exit checks are unavailable.".to_string(),
-            RunnerError::Failed(message) => message,
-        })
+    let exits =
+        session::confirm_pending_exits(pending, &identities, &mut runner).map_err(|error| {
+            match error {
+                RunnerError::SessionInactive => "Process exit checks are unavailable.".to_string(),
+                RunnerError::Failed(message) => message,
+            }
+        })?;
+    for app in exits {
+        confirmed.push(app.clone());
+        session::record_closed_app(closed, app);
+    }
+    Ok(())
 }
 
 /// Confirm exits for everything still pending at a session teardown, then
@@ -552,13 +1218,20 @@ fn teardown_pending(
     backlog_deadlines: &mut HashMap<(u32, i64), Instant>,
 ) -> Option<String> {
     let mut errors: Vec<String> = Vec::new();
-    if let Err(error) = reconcile_pending_exits(app, pending, closed) {
+    let mut confirmed = Vec::new();
+    if let Err(error) = reconcile_pending_exits(app, pending, closed, &mut confirmed) {
         errors.push(format!("Could not confirm closed apps: {error}"));
     }
     let deadline = Instant::now() + RECOVERY_BACKLOG_WINDOW;
     for (identity, close) in pending.drain() {
         backlog.insert(identity, close);
         backlog_deadlines.insert(identity, deadline);
+    }
+    // Only capture closures confirmed in this teardown; entries retained in
+    // the buffer from an earlier failed publish were already captured for
+    // their own session.
+    if let Err(error) = capture_closed_app_violations_locked(app, &confirmed) {
+        errors.push(format!("Could not save session violations: {error}"));
     }
     match publish_closed_apps(app, closed) {
         // Only clear the buffer once the records are durably written; on
@@ -581,8 +1254,14 @@ fn retry_recovery_backlog(
     closed: &mut Vec<ClosedApp>,
 ) -> Option<String> {
     let mut errors: Vec<String> = Vec::new();
-    if let Err(error) = reconcile_pending_exits(app, backlog, closed) {
+    let mut confirmed = Vec::new();
+    if let Err(error) = reconcile_pending_exits(app, backlog, closed, &mut confirmed) {
         errors.push(format!("Could not confirm closed apps: {error}"));
+    }
+    // Backlog confirmations belong to the session that originally requested
+    // the close; record them if a tracker is still available.
+    if let Err(error) = capture_closed_app_violations(app, &confirmed) {
+        errors.push(format!("Could not save session violations: {error}"));
     }
     match publish_closed_apps(app, closed) {
         Ok(()) => closed.clear(),
@@ -715,8 +1394,10 @@ fn publish_pending_closures(app: &AppHandle, pending: &session::PendingProcesses
     let mut closures: Vec<PendingClosure> = pending
         .values()
         .filter_map(|close| {
-            let remaining =
-                session::CLOSE_GRACE_SECS.saturating_sub(close.requested_at.elapsed().as_secs());
+            let remaining = close
+                .grace
+                .as_secs()
+                .saturating_sub(close.requested_at.elapsed().as_secs());
             if remaining > session::CLOSE_WARNING_SECS {
                 None
             } else {
@@ -744,91 +1425,45 @@ fn get_pending_closures(
         .map_err(|_| "Pending-closure list is unavailable.".to_string())
 }
 
-#[tauri::command]
-fn get_closed_apps(app: AppHandle) -> Result<ClosedAppsSnapshot, String> {
-    let _recovery_lock = acquire_recovery_lock(&app)?;
+/// Retry failed relaunch entries buffered in memory. Caller holds the
+/// recovery lock.
+fn flush_failed_closed_apps(app: &AppHandle) -> Result<(), String> {
     let retry_state = app.state::<FailedClosedAppsRetry>();
     let mut pending = retry_state
         .0
         .lock()
         .map_err(|_| "Failed-relaunch list is unavailable.".to_string())?;
-    flush_failed_closed_apps_locked(&app, &mut pending)?;
-    drop(pending);
-    read_closed_apps(&app)
+    flush_failed_closed_apps_locked(app, &mut pending)
 }
 
-#[tauri::command]
-fn dismiss_closed_apps(app: AppHandle, batch_id: u64) -> Result<(), String> {
-    let _recovery_lock = acquire_recovery_lock(&app)?;
-    let retry_state = app.state::<FailedClosedAppsRetry>();
-    let mut pending = retry_state
-        .0
-        .lock()
-        .map_err(|_| "Failed-relaunch list is unavailable.".to_string())?;
-    flush_failed_closed_apps_locked(&app, &mut pending)?;
-    drop(pending);
-    let mut data = read_closed_apps(&app)?;
-    if data.batch_id != batch_id {
-        return Err("The closed-app list changed; review the updated list.".to_string());
-    }
-    let apps = std::mem::take(&mut data.apps);
-    mark_identities_consumed(&mut data, &apps);
-    data.batch_id += 1;
-    persist_closed_apps(&app, &data)?;
-    Ok(())
-}
-
-#[tauri::command]
-fn reopen_closed_apps(app: AppHandle, batch_id: u64) -> Result<ReopenOutcome, String> {
-    // Hold the session, store, and recovery locks for the whole operation.
-    // A concurrent Start (in this or another instance) cannot commit a
-    // successor session between the check and the launches, and no other
-    // process can mutate the recovery list meanwhile.
-    let session_lock = app.state::<FocusSessionLock>();
-    let _session_guard = session_lock
-        .0
-        .lock()
-        .map_err(|_| "Session state is unavailable.".to_string())?;
-    let _store_lock = acquire_store_lock(&app)?;
-    let _recovery_lock = acquire_recovery_lock(&app)?;
-    let retry_state = app.state::<FailedClosedAppsRetry>();
-    let mut pending = retry_state
-        .0
-        .lock()
-        .map_err(|_| "Failed-relaunch list is unavailable.".to_string())?;
-    flush_failed_closed_apps_locked(&app, &mut pending)?;
-    drop(pending);
-
-    let path = active_session_file(&app)?;
-    match read_active_session(&path) {
-        Ok(Some(active)) if active.ends_at > unix_now() => {
-            return Err(
-                "A focus session is active; end it before reopening closed apps.".to_string(),
-            );
+/// Relaunch the current recovery batch. Caller holds the session, store,
+/// and recovery locks and has flushed failed relaunch retries. When
+/// `expected_batch_id` is set, the on-disk batch must match it so a stale UI
+/// snapshot cannot act on a changed list.
+fn reopen_closed_batch_locked(
+    app: &AppHandle,
+    expected_batch_id: Option<u64>,
+) -> Result<ReopenOutcome, String> {
+    let mut data = read_closed_apps(app)?;
+    if let Some(batch_id) = expected_batch_id {
+        if data.batch_id != batch_id {
+            return Err("The closed-app list changed; review the updated list.".to_string());
         }
-        Ok(_) => {}
-        Err(ReadActiveSessionError::Invalid(error)) => {
-            eprintln!("Ignoring invalid active session file: {error}");
-        }
-        // Fail closed: an unreadable session file must never grant launch
-        // authority to recovery.
-        Err(ReadActiveSessionError::Io(error)) => {
-            return Err(format!(
-                "Could not verify the focus session before reopening apps: {error}"
-            ));
-        }
-    }
-
-    let mut data = read_closed_apps(&app)?;
-    if data.batch_id != batch_id {
-        return Err("The closed-app list changed; review the updated list.".to_string());
     }
     let closed = std::mem::take(&mut data.apps);
+    if closed.is_empty() {
+        return Ok(ReopenOutcome {
+            batch_id: data.batch_id,
+            apps: Vec::new(),
+            launched: 0,
+            failed: Vec::new(),
+        });
+    }
     mark_identities_consumed(&mut data, &closed);
     data.batch_id += 1;
     // Persist the removal before launching so a crash cannot offer the
     // same app again (and launch it twice) from a stale batch.
-    persist_closed_apps(&app, &data)?;
+    persist_closed_apps(app, &data)?;
 
     let mut launched = 0;
     let mut failed: Vec<ClosedApp> = Vec::new();
@@ -862,7 +1497,7 @@ fn reopen_closed_apps(app: AppHandle, batch_id: u64) -> Result<ReopenOutcome, St
     }
     // Restore window geometry once the relaunched processes have created
     // their main windows. Each app is watched on its own background thread so
-    // a slow-starting app never delays the command result or the other apps.
+    // a slow-starting app never delays the caller or the other apps.
     #[cfg(windows)]
     for (pid, placement) in restore_placements {
         std::thread::spawn(move || win32::restore_window_placement_for_pid(pid, &placement));
@@ -877,7 +1512,7 @@ fn reopen_closed_apps(app: AppHandle, batch_id: u64) -> Result<ReopenOutcome, St
             session::record_closed_app(&mut data.apps, entry.clone());
         }
         data.batch_id += 1;
-        if let Err(error) = persist_closed_apps(&app, &data) {
+        if let Err(error) = persist_closed_apps(app, &data) {
             let state = app.state::<FailedClosedAppsRetry>();
             match state.0.lock() {
                 Ok(mut pending) => {
@@ -903,6 +1538,111 @@ fn reopen_closed_apps(app: AppHandle, batch_id: u64) -> Result<ReopenOutcome, St
     })
 }
 
+#[tauri::command]
+fn get_closed_apps(app: AppHandle) -> Result<ClosedAppsSnapshot, String> {
+    let _recovery_lock = acquire_recovery_lock(&app)?;
+    flush_failed_closed_apps(&app)?;
+    read_closed_apps(&app)
+}
+
+#[tauri::command]
+fn dismiss_closed_apps(app: AppHandle, batch_id: u64) -> Result<(), String> {
+    let _recovery_lock = acquire_recovery_lock(&app)?;
+    flush_failed_closed_apps(&app)?;
+    let mut data = read_closed_apps(&app)?;
+    if data.batch_id != batch_id {
+        return Err("The closed-app list changed; review the updated list.".to_string());
+    }
+    let apps = std::mem::take(&mut data.apps);
+    mark_identities_consumed(&mut data, &apps);
+    data.batch_id += 1;
+    persist_closed_apps(&app, &data)?;
+    Ok(())
+}
+
+#[tauri::command]
+fn reopen_closed_apps(app: AppHandle, batch_id: u64) -> Result<ReopenOutcome, String> {
+    // Hold the session, store, and recovery locks for the whole operation.
+    // A concurrent Start (in this or another instance) cannot commit a
+    // successor session between the check and the launches, and no other
+    // process can mutate the recovery list meanwhile.
+    let session_lock = app.state::<FocusSessionLock>();
+    let _session_guard = session_lock
+        .0
+        .lock()
+        .map_err(|_| "Session state is unavailable.".to_string())?;
+    let _store_lock = acquire_store_lock(&app)?;
+    let _recovery_lock = acquire_recovery_lock(&app)?;
+    flush_failed_closed_apps(&app)?;
+
+    let path = active_session_file(&app)?;
+    match read_active_session(&path) {
+        Ok(Some(active)) if active.is_paused() || !active.is_expired_at(unix_now()) => {
+            return Err(
+                "A focus session is active; end it before reopening closed apps.".to_string(),
+            );
+        }
+        Ok(_) => {}
+        Err(ReadActiveSessionError::Invalid(error)) => {
+            eprintln!("Ignoring invalid active session file: {error}");
+        }
+        // Fail closed: an unreadable session file must never grant launch
+        // authority to recovery.
+        Err(ReadActiveSessionError::Io(error)) => {
+            return Err(format!(
+                "Could not verify the focus session before reopening apps: {error}"
+            ));
+        }
+    }
+
+    reopen_closed_batch_locked(&app, Some(batch_id))
+}
+
+/// Restore apps closed during the session when the user opted in. Runs on a
+/// worker thread; re-validates that no session is active (including paused)
+/// under the same locks as the UI command and fails closed on unreadable
+/// session data.
+fn auto_reopen_closed_apps(app: &AppHandle) {
+    let result = (|| -> Result<(), String> {
+        let session_lock = app.state::<FocusSessionLock>();
+        let _session_guard = session_lock
+            .0
+            .lock()
+            .map_err(|_| "Session state is unavailable.".to_string())?;
+        let _store_lock = acquire_store_lock(app)?;
+        let settings = load_settings_locked(app);
+        if !settings.auto_reopen_closed_apps {
+            return Ok(());
+        }
+        let _recovery_lock = acquire_recovery_lock(app)?;
+        flush_failed_closed_apps(app)?;
+        let path = active_session_file(app)?;
+        match read_active_session(&path) {
+            Ok(Some(active)) if active.is_paused() || !active.is_expired_at(unix_now()) => {
+                return Ok(());
+            }
+            Ok(_) => {}
+            Err(ReadActiveSessionError::Invalid(error)) => {
+                eprintln!("Ignoring invalid active session file: {error}");
+            }
+            Err(ReadActiveSessionError::Io(error)) => {
+                return Err(format!(
+                    "Could not verify the focus session before reopening apps: {error}"
+                ));
+            }
+        }
+        reopen_closed_batch_locked(app, None).map(|_| ())
+    })();
+    if let Err(error) = result {
+        eprintln!("Could not auto-reopen closed apps: {error}");
+    }
+}
+
+fn spawn_auto_reopen(app: &AppHandle) {
+    let app = app.clone();
+    std::thread::spawn(move || auto_reopen_closed_apps(&app));
+}
+
 const RECOVERY_BACKLOG_RETRY: Duration = Duration::from_secs(10);
 const RECOVERY_BACKLOG_WINDOW: Duration = Duration::from_secs(300);
 
@@ -917,6 +1657,7 @@ fn start_session_monitor(app: AppHandle) {
         let mut backlog_deadlines: HashMap<(u32, i64), Instant> = HashMap::new();
         let mut last_backlog_retry: Option<Instant> = None;
         let mut last_session_id: Option<String> = None;
+        let mut notified_five_minute_session: Option<String> = None;
         loop {
             std::thread::sleep(Duration::from_secs(2));
 
@@ -952,9 +1693,12 @@ fn start_session_monitor(app: AppHandle) {
                 }
             }
 
+            let mut session_started_for_notification = false;
+            let mut transition_error: Option<String> = None;
+
             // Only hold the session lock while reading or updating the persisted
             // session; enforcement scans processes and can take a moment.
-            let active = {
+            let (active, settings) = {
                 let state = app.state::<FocusSessionLock>();
                 let Ok(_guard) = state.0.lock() else {
                     set_enforcement_health(
@@ -981,6 +1725,8 @@ fn start_session_monitor(app: AppHandle) {
                         continue;
                     }
                 };
+                flush_retained_violations_locked(&app);
+                let settings = load_settings_locked(&app);
                 let path = match active_session_file(&app) {
                     Ok(path) => path,
                     Err(error) => {
@@ -996,8 +1742,25 @@ fn start_session_monitor(app: AppHandle) {
                     }
                 };
                 match read_active_session(&path) {
-                    Ok(Some(active)) => {
-                        if active.ends_at <= unix_now() {
+                    Ok(Some(mut active)) => {
+                        let now = unix_now();
+                        if active.is_paused()
+                            && active.paused_until.is_some_and(|until| until <= now)
+                        {
+                            active.resume_at(now);
+                            if let Err(error) = write_active_session(&path, Some(&active)) {
+                                set_enforcement_health(
+                                    &app,
+                                    EnforcementHealth {
+                                        session_id: Some(active.session_id.clone()),
+                                        healthy: false,
+                                        error: Some(error),
+                                    },
+                                );
+                                continue;
+                            }
+                        }
+                        if active.is_expired_at(unix_now()) {
                             let expired_session_id = active.session_id.clone();
                             let teardown_error = teardown_pending(
                                 &app,
@@ -1008,16 +1771,47 @@ fn start_session_monitor(app: AppHandle) {
                             );
                             publish_pending_closures(&app, &HashMap::new());
                             last_session_id = None;
-                            let write_error = write_active_session(&path, None).err();
-                            let error = match (write_error, teardown_error) {
-                                (Some(write), Some(teardown)) => {
-                                    Some(format!("{write}; {teardown}"))
-                                }
-                                (Some(write), None) => Some(write),
-                                (None, Some(teardown)) => Some(teardown),
-                                (None, None) => None,
+                            notified_five_minute_session = None;
+                            let record_result =
+                                record_session_history_locked(&app, &active, active.ends_at, true);
+                            let write_result = if record_result.is_ok() {
+                                merge_and_clear_previous_session_violations_locked(&app);
+                                write_active_session(&path, None)
+                            } else {
+                                Ok(())
                             };
-                            match error {
+                            let cleared = record_result.is_ok() && write_result.is_ok();
+                            if cleared && settings.notify_expiry {
+                                notify::notify(
+                                    &app,
+                                    "Focus session complete",
+                                    &format!(
+                                        "{} has ended. Apps Zanshin closed are ready to reopen.",
+                                        active.activity.name
+                                    ),
+                                );
+                            }
+                            let mut errors: Vec<String> = Vec::new();
+                            if let Some(error) = teardown_error {
+                                errors.push(error);
+                            }
+                            if let Err(error) = record_result {
+                                errors.push(format!("Could not record session history: {error}"));
+                            }
+                            if let Err(error) = write_result {
+                                errors.push(error);
+                            }
+                            if cleared {
+                                update_tray(&app, None);
+                                if settings.auto_reopen_closed_apps {
+                                    spawn_auto_reopen(&app);
+                                }
+                            }
+                            match if errors.is_empty() {
+                                None
+                            } else {
+                                Some(errors.join("; "))
+                            } {
                                 Some(error) => set_enforcement_health(
                                     &app,
                                     EnforcementHealth {
@@ -1030,7 +1824,34 @@ fn start_session_monitor(app: AppHandle) {
                             }
                             continue;
                         }
-                        active
+                        // Session transitions are handled under the same
+                        // session/store locks as the read, so a concurrent
+                        // end_session history write cannot race the flush and
+                        // an already-ended session is never started here.
+                        if last_session_id.as_deref() != Some(active.session_id.as_str()) {
+                            let teardown_error = teardown_pending(
+                                &app,
+                                &mut pending_processes,
+                                &mut closed_this_session,
+                                &mut recovery_backlog,
+                                &mut backlog_deadlines,
+                            );
+                            publish_pending_closures(&app, &HashMap::new());
+                            let begin_error =
+                                begin_session_violations_locked(&app, &active.session_id).err();
+                            last_session_id = Some(active.session_id.clone());
+                            notified_five_minute_session = None;
+                            session_started_for_notification = settings.notify_session_start;
+                            transition_error = match (teardown_error, begin_error) {
+                                (Some(teardown), Some(begin)) => {
+                                    Some(format!("{teardown}; {begin}"))
+                                }
+                                (Some(teardown), None) => Some(teardown),
+                                (None, Some(begin)) => Some(begin),
+                                (None, None) => None,
+                            };
+                        }
+                        (active, settings)
                     }
                     Ok(None) => {
                         let teardown_error = teardown_pending(
@@ -1041,7 +1862,13 @@ fn start_session_monitor(app: AppHandle) {
                             &mut backlog_deadlines,
                         );
                         publish_pending_closures(&app, &HashMap::new());
-                        last_session_id = None;
+                        let had_session = last_session_id.take().is_some();
+                        notified_five_minute_session = None;
+                        merge_and_clear_previous_session_violations_locked(&app);
+                        update_tray(&app, None);
+                        if had_session && settings.auto_reopen_closed_apps {
+                            spawn_auto_reopen(&app);
+                        }
                         set_enforcement_health(
                             &app,
                             EnforcementHealth {
@@ -1078,24 +1905,92 @@ fn start_session_monitor(app: AppHandle) {
                 }
             };
 
-            if last_session_id.as_deref() != Some(active.session_id.as_str()) {
-                let teardown_error = teardown_pending(
+            if session_started_for_notification {
+                notify::notify(
                     &app,
-                    &mut pending_processes,
-                    &mut closed_this_session,
-                    &mut recovery_backlog,
-                    &mut backlog_deadlines,
+                    "Focus session started",
+                    &format!(
+                        "{} — {} minutes. Apps outside this session's allowed list will be closed.",
+                        active.activity.name, active.activity.duration_minutes
+                    ),
                 );
-                publish_pending_closures(&app, &HashMap::new());
-                last_session_id = Some(active.session_id.clone());
+            }
+
+            if active.is_paused() {
+                // Pausing suspends enforcement. Confirm any pending exits
+                // read-only and publish confirmed closures, then move the
+                // remaining pending entries into the read-only recovery
+                // backlog so their recovery metadata survives the pause while
+                // no enforcement timer or violation carries across it.
+                let mut pause_error = transition_error;
+                if !pending_processes.is_empty() {
+                    let mut confirmed = Vec::new();
+                    if let Err(error) = reconcile_pending_exits(
+                        &app,
+                        &mut pending_processes,
+                        &mut closed_this_session,
+                        &mut confirmed,
+                    ) {
+                        let message = format!("Could not confirm closed apps: {error}");
+                        pause_error = Some(match pause_error {
+                            Some(previous) => format!("{previous}; {message}"),
+                            None => message,
+                        });
+                    }
+                    if let Err(error) = capture_closed_app_violations(&app, &confirmed) {
+                        let message = format!("Could not save session violations: {error}");
+                        pause_error = Some(match pause_error {
+                            Some(previous) => format!("{previous}; {message}"),
+                            None => message,
+                        });
+                    }
+                    let deadline = Instant::now() + RECOVERY_BACKLOG_WINDOW;
+                    for (identity, close) in pending_processes.drain() {
+                        recovery_backlog.insert(identity, close);
+                        backlog_deadlines.insert(identity, deadline);
+                    }
+                    publish_pending_closures(&app, &HashMap::new());
+                }
+                if !closed_this_session.is_empty() {
+                    match publish_closed_apps(&app, &closed_this_session) {
+                        Ok(()) => closed_this_session.clear(),
+                        Err(error) => {
+                            let message = format!("Could not save closed apps: {error}");
+                            pause_error = Some(match pause_error {
+                                Some(previous) => format!("{previous}; {message}"),
+                                None => message,
+                            });
+                        }
+                    }
+                }
+                update_tray(&app, Some(&active));
                 set_enforcement_health(
                     &app,
                     EnforcementHealth {
                         session_id: Some(active.session_id.clone()),
-                        healthy: false,
-                        error: teardown_error,
+                        healthy: pause_error.is_none(),
+                        error: pause_error,
                     },
                 );
+                continue;
+            }
+
+            update_tray(&app, Some(&active));
+
+            let remaining = active.remaining_secs(unix_now());
+            let planned_duration = active.ends_at.saturating_sub(active.started_at);
+            if settings.notify_five_minute_warning
+                && planned_duration > 300
+                && remaining > 0
+                && remaining <= 300
+                && notified_five_minute_session.as_deref() != Some(active.session_id.as_str())
+            {
+                notify::notify(
+                    &app,
+                    "Five minutes left",
+                    &format!("{} ends in about 5 minutes.", active.activity.name),
+                );
+                notified_five_minute_session = Some(active.session_id.clone());
             }
 
             if let Err(error) =
@@ -1112,6 +2007,8 @@ fn start_session_monitor(app: AppHandle) {
                 continue;
             }
 
+            let pending_before: std::collections::HashSet<(u32, i64)> =
+                pending_processes.keys().copied().collect();
             let mut runner = SessionEnforcementRunner {
                 app: &app,
                 session_id: &active.session_id,
@@ -1119,18 +2016,42 @@ fn start_session_monitor(app: AppHandle) {
             let mut on_pending_change = |pending: &session::PendingProcesses| {
                 publish_pending_closures(&app, pending);
             };
+            let mut confirmed_exits = Vec::new();
             let outcome = enforce_allowed_apps(
                 &active.activity.allowed_apps,
                 // Browsers carry the website session: keep them open when
                 // the activity allows websites and let Focus Guard
                 // restrict destinations inside them.
-                !activity::canonicalize_allowed_websites(&active.activity.allowed_websites)
-                    .is_empty(),
+                settings.browser_exemption_enabled
+                    && !activity::canonicalize_allowed_websites(&active.activity.allowed_websites)
+                        .is_empty(),
+                Duration::from_secs(settings.grace_period_secs),
+                &settings.extra_protected_apps,
                 &mut pending_processes,
                 &mut closed_this_session,
+                &mut confirmed_exits,
                 &mut on_pending_change,
                 &mut runner,
             );
+            // Only closures confirmed during this pass belong to the current
+            // session; entries retained from an earlier failed publish were
+            // captured for their own session already. Capture every confirmed
+            // process instance before executable-level deduplication.
+            let violation_result = capture_closed_app_violations(&app, &confirmed_exits);
+            if settings.notify_blocked_apps {
+                for (identity, close) in pending_processes.iter() {
+                    if !pending_before.contains(identity) {
+                        notify::notify(
+                            &app,
+                            "App closed",
+                            &format!(
+                                "{} is closing because it is not allowed during {}.",
+                                close.name, active.activity.name
+                            ),
+                        );
+                    }
+                }
+            }
             // Publish confirmed closures after every pass so a restart
             // cannot lose them while the session is still running. Keep
             // the buffer on write failure so the next pass retries it.
@@ -1139,32 +2060,35 @@ fn start_session_monitor(app: AppHandle) {
                 closed_this_session.clear();
             }
             let session_id = active.session_id;
+            let outcome_completed = matches!(outcome, Ok(EnforcementOutcome::Completed));
+            let outcome_inactive = matches!(outcome, Ok(EnforcementOutcome::SessionInactive));
+            let mut errors: Vec<String> = Vec::new();
+            if let Some(error) = transition_error {
+                errors.push(error);
+            }
             match outcome {
-                Ok(EnforcementOutcome::Completed) => set_enforcement_health(
-                    &app,
-                    EnforcementHealth {
-                        session_id: Some(session_id.clone()),
-                        healthy: true,
-                        error: None,
-                    },
-                ),
+                Ok(EnforcementOutcome::Completed) => {}
                 Ok(EnforcementOutcome::SessionInactive) => {}
-                Err(error) => set_enforcement_health(
-                    &app,
-                    EnforcementHealth {
-                        session_id: Some(session_id.clone()),
-                        healthy: false,
-                        error: Some(error),
-                    },
-                ),
+                Err(error) => errors.push(error),
             }
             if let Err(error) = publish_result {
+                errors.push(format!("Could not save closed apps: {error}"));
+            }
+            if let Err(error) = violation_result {
+                errors.push(format!("Could not save session violations: {error}"));
+            }
+            if !outcome_inactive || !errors.is_empty() {
+                let error = if errors.is_empty() {
+                    None
+                } else {
+                    Some(errors.join("; "))
+                };
                 set_enforcement_health(
                     &app,
                     EnforcementHealth {
                         session_id: Some(session_id),
-                        healthy: false,
-                        error: Some(format!("Could not save closed apps: {error}")),
+                        healthy: error.is_none() && outcome_completed,
+                        error,
                     },
                 );
             }
@@ -1172,9 +2096,99 @@ fn start_session_monitor(app: AppHandle) {
     });
 }
 
+fn toggle_pause_for_active_session(app: &AppHandle) -> Result<(), String> {
+    let session_lock = app.state::<FocusSessionLock>();
+    let _guard = session_lock
+        .0
+        .lock()
+        .map_err(|_| "Session state is unavailable.".to_string())?;
+    let _store_lock = acquire_store_lock(app)?;
+    flush_retained_violations_locked(app);
+    let path = active_session_file(app)?;
+    let Some(mut active) = read_active_session(&path).map_err(|error| error.to_string())? else {
+        update_tray(app, None);
+        return Ok(());
+    };
+    let now = unix_now();
+    if active.is_expired_at(now) {
+        finish_active_session_locked(app, &active)?;
+        return Ok(());
+    }
+    if active.is_paused() {
+        active.resume_at(now);
+    } else {
+        active.paused_at = Some(now);
+        active.paused_until = None;
+    }
+    write_active_session(&path, Some(&active))?;
+    update_tray(app, Some(&active));
+    Ok(())
+}
+
+fn end_active_session_from_tray(app: &AppHandle) -> Result<(), String> {
+    let session_lock = app.state::<FocusSessionLock>();
+    let _guard = session_lock
+        .0
+        .lock()
+        .map_err(|_| "Session state is unavailable.".to_string())?;
+    let _store_lock = acquire_store_lock(app)?;
+    flush_retained_violations_locked(app);
+    let path = active_session_file(app)?;
+    match read_active_session(&path).map_err(|error| error.to_string())? {
+        Some(active) => finish_active_session_locked(app, &active),
+        None => {
+            update_tray(app, None);
+            Ok(())
+        }
+    }
+}
+
+fn handle_tray_menu_event(app: &AppHandle, id: &str) {
+    match id {
+        "show" => show_main_window(app),
+        "pause" => {
+            let app = app.clone();
+            // Menu callbacks run on the main thread; do file I/O and menu
+            // label updates from a worker thread to avoid blocking it.
+            std::thread::spawn(move || {
+                if let Err(error) = toggle_pause_for_active_session(&app) {
+                    eprintln!("Could not toggle pause from tray: {error}");
+                }
+            });
+        }
+        "end" => {
+            let app = app.clone();
+            std::thread::spawn(move || {
+                if let Err(error) = end_active_session_from_tray(&app) {
+                    eprintln!("Could not end session from tray: {error}");
+                } else {
+                    spawn_auto_reopen(&app);
+                }
+            });
+        }
+        "quit" => {
+            app.state::<QuitRequested>().0.store(true, Ordering::SeqCst);
+            app.exit(0);
+        }
+        _ => {}
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
+            if !argv.iter().any(|arg| arg == "--hidden") {
+                show_main_window(app);
+            }
+        }))
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_autostart::init(
+            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+            Some(vec!["--hidden"]),
+        ))
+        .plugin(tauri_plugin_window_state::Builder::default().build())
         .manage(ActivityStorageLock(Mutex::new(())))
         .manage(FocusSessionLock(Mutex::new(())))
         .manage(EnforcementHealthState(Mutex::new(
@@ -1182,11 +2196,67 @@ pub fn run() {
         )))
         .manage(PendingClosuresState(Mutex::new(Vec::new())))
         .manage(FailedClosedAppsRetry(Mutex::new(Vec::new())))
+        .manage(SessionViolationsState::default())
+        .manage(QuitRequested(AtomicBool::new(false)))
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                let app = window.app_handle();
+                let quitting = app.state::<QuitRequested>().0.load(Ordering::SeqCst);
+                if !quitting {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
+        })
         .setup(|app| {
+            let show_item =
+                tauri::menu::MenuItem::with_id(app, "show", "Show Zanshin", true, None::<&str>)?;
+            let pause_item =
+                tauri::menu::MenuItem::with_id(app, "pause", "Pause session", false, None::<&str>)?;
+            let end_item =
+                tauri::menu::MenuItem::with_id(app, "end", "End session", false, None::<&str>)?;
+            let quit_item =
+                tauri::menu::MenuItem::with_id(app, "quit", "Quit Zanshin", true, None::<&str>)?;
+            let menu = tauri::menu::Menu::with_items(
+                app,
+                &[&show_item, &pause_item, &end_item, &quit_item],
+            )?;
+            tauri::tray::TrayIconBuilder::with_id("main-tray")
+                .icon(
+                    app.default_window_icon()
+                        .ok_or("missing default window icon")?
+                        .clone(),
+                )
+                .tooltip("Zanshin - no active session")
+                .menu(&menu)
+                .show_menu_on_left_click(false)
+                .on_menu_event(|app, event| {
+                    handle_tray_menu_event(app, event.id.as_ref());
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let tauri::tray::TrayIconEvent::Click {
+                        button: tauri::tray::MouseButton::Left,
+                        button_state: tauri::tray::MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        show_main_window(tray.app_handle());
+                    }
+                })
+                .build(app)?;
+            app.manage(TrayMenuState {
+                pause: pause_item,
+                end: end_item,
+            });
+            if std::env::args().any(|arg| arg == "--hidden") {
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.hide();
+                }
+            }
+            restore_session_violations(app.handle());
             start_session_monitor(app.handle().clone());
             Ok(())
         })
-        .plugin(tauri_plugin_opener::init())
         .invoke_handler(tauri::generate_handler![
             get_activities,
             add_activity,
@@ -1194,9 +2264,19 @@ pub fn run() {
             update_activity,
             get_app_candidates,
             get_website_candidates,
+            get_session_history,
             get_active_session,
             start_session,
             end_session,
+            pause_session,
+            resume_session,
+            extend_session,
+            get_settings,
+            update_settings,
+            get_autostart_enabled,
+            set_autostart_enabled,
+            get_integration_status,
+            register_native_host,
             enforcement_supported,
             get_enforcement_health,
             get_pending_closures,

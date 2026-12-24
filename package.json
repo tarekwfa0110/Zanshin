@@ -11,7 +11,8 @@
     "build:native-host": "cargo build --release --manifest-path src-tauri/Cargo.toml --bin zanshin-native-host",
     "preview": "vite preview",
     "tauri": "tauri",
-    "test:extension": "node --test extension/tests/rules.test.mjs"
+    "test:extension": "node --test extension/tests/rules.test.mjs",
+    "test:recommender": "node --test --experimental-strip-types tests/recommender.test.ts"
   },
   "dependencies": {
     "@tailwindcss/vite": "^4.3.2",

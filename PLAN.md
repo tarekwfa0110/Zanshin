@@ -146,7 +146,7 @@ groups suggestions by source and supports search and free-text entry.
 Never read browsing history silently; manual domain entry and existing
 validation stay.
 
-## Phase 3 — Recommendation algorithm v1 + session history
+## Phase 3 — Recommendation algorithm v1 + session history - [x] implemented
 
 Prerequisite: persist session history (activity, start/end, completed or
 ended early, started-app violations) — needed for any learning and for
@@ -162,25 +162,45 @@ Replace `scoreActivity` with a transparent, weighted, unit-tested scorer:
 Outputs: ranked top 3, deterministic tie-breaks, no repeat of the
 just-finished activity. Tune weights later from history once data exists.
 
-## Phase 4 — Real-life polish
+Implemented: finished sessions (completed or ended early) are persisted to
+`session_history.json` by `src-tauri/src/history.rs` (capped at 2000 entries,
+violations merged by process identity during teardown) and exposed through
+`get_session_history`. The scorer lives in `src/recommender.ts` (weights:
+0.45 time, 0.20 now-fit, 0.25 history, 0.10 variety; Gaussian sigma 90
+minutes), renders its top reason as a chip on the featured cards, and is
+covered by `npm run test:recommender` (Node test runner).
 
-- **Tray icon** (Tauri `tray-icon`): show remaining time, pause/end from
-  tray, hide-on-close instead of quit.
+## Phase 4 — Real-life polish — [x] implemented
+
+- **Tray icon** (`tauri::tray`): tooltip shows remaining time or paused
+  state, menu has Show / Pause-Resume / End / Quit, left click shows the
+  window, closing the window hides to tray unless Quit was chosen, and
+  `--hidden` starts minimized (used by autostart).
 - **Notifications** (`tauri-plugin-notification`): session start, 5-min
-  warning, expiry, blocked-app attempts.
+  warning, expiry, and blocked-app attempts, each toggleable. Notifications
+  are sent from Rust so they also fire while hidden in the tray.
 - **Autostart** (`tauri-plugin-autostart`, opt-in) + **single-instance**
-  + **window-state** plugins.
-- **Session controls**: pause (freeze enforcement + timer), extend
-  (+10/25 min), break timer inside long sessions.
-- **Settings page**: grace period, protected apps, browser exemption
-  toggle, restore-closed-apps default, notification toggles.
-- **Onboarding wizard**: detect extension installed/connected and native
-  host registered; link to exact steps (replaces README-only setup).
-- **Diagnostics view**: enforcement health, native-host/manifest status,
-  recent enforcement actions (what was closed and why).
-- **History & stats**: completed sessions, focus minutes per activity.
-- Hygiene: set a real CSP (currently `null`), consistent empty/error
-  states, keyboard shortcuts, full manual-cleanup of mojibake characters.
+  (second launch focuses the window) + **window-state** plugins.
+- **Session controls**: pause (freezes remaining time and suspends
+  enforcement), 5-min break with auto-resume, extend (+10/+25 min), and
+  keyboard shortcuts (`Alt+1..5` pages, `Alt+P` pause/resume).
+- **Settings page** (`src/SettingsPage.tsx`, `src-tauri/src/settings.rs`):
+  grace period (0-60s, captured per close request so in-flight countdowns
+  do not move), extra protected apps, browser exemption toggle, restore
+  closed apps automatically, notification toggles, launch at sign-in, and
+  a link to browser-guard setup.
+- **Onboarding wizard** (`src/OnboardingDialog.tsx`): shows first launch
+  setup steps, detects native host / manifest / extension connection
+  through `get_integration_status`, and can register a Chromium extension
+  ID directly from the app (`register_native_host`).
+- **Diagnostics view** (`src/DiagnosticsPage.tsx`): enforcement health,
+  pending closures, native-host and per-browser registration status,
+  last extension connection, and recent enforcement actions.
+- **History & stats** (`src/StatsPage.tsx`): focus time, completed vs.
+  ended-early sessions, apps closed per activity, and recent sessions.
+- Hygiene: real CSP (including `ipc: http://ipc.localhost` and Google
+  Fonts origins, with a dev CSP for Vite HMR), consistent empty/error
+  states, keyboard shortcuts, and verified UTF-8 sources.
 
 ## Phase 5 — Browser coverage + distribution
 
