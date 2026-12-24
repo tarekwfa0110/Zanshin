@@ -7,10 +7,28 @@ export type Activity = {
     allowed_websites: string[];
 };
 
+export type WindowPlacement = {
+    show_cmd: number;
+    flags: number;
+    min_x: number;
+    min_y: number;
+    max_x: number;
+    max_y: number;
+    normal_left: number;
+    normal_top: number;
+    normal_right: number;
+    normal_bottom: number;
+    work_left: number;
+    work_top: number;
+    work_right: number;
+    work_bottom: number;
+};
+
 export type ClosedApp = {
     name: string;
     path: string | null;
     title: string | null;
+    placement?: WindowPlacement | null;
 };
 
 export type ClosedAppsBatch = {

@@ -4,7 +4,6 @@ use std::{
     collections::HashMap,
     fs,
     path::Path,
-    process::Output,
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -33,6 +32,26 @@ pub fn new_session_id() -> String {
     )
 }
 
+/// Best-effort snapshot of a closed app's window placement so it can be
+/// restored when the user reopens the app after the session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct WindowPlacement {
+    pub show_cmd: u32,
+    pub flags: u32,
+    pub min_x: i32,
+    pub min_y: i32,
+    pub max_x: i32,
+    pub max_y: i32,
+    pub normal_left: i32,
+    pub normal_top: i32,
+    pub normal_right: i32,
+    pub normal_bottom: i32,
+    pub work_left: i32,
+    pub work_top: i32,
+    pub work_right: i32,
+    pub work_bottom: i32,
+}
+
 /// An app enforcement closed during a session, remembered so the user can
 /// be offered to reopen it when the session ends. `path` may be unavailable
 /// for protected processes; such entries can be listed but not relaunched.
@@ -41,6 +60,8 @@ pub struct ClosedApp {
     pub name: String,
     pub path: Option<String>,
     pub title: Option<String>,
+    #[serde(default)]
+    pub placement: Option<WindowPlacement>,
 }
 
 /// Grace period between the graceful close request and the force kill,
@@ -56,75 +77,133 @@ pub struct PendingClose {
     pub name: String,
     pub path: Option<String>,
     pub title: Option<String>,
+    pub placement: Option<WindowPlacement>,
     pub kill_sent: bool,
 }
 
-/// One read-only script that checks every given process identity and
-/// emits the ones confirmed gone (no such process, or the pid now belongs
-/// to a different instance) as JSON. `with_guard` prepends the session
-/// guard for in-session use; teardown after the session ended uses
-/// identity checks only.
-#[cfg(windows)]
-fn exit_check_script(identities: &[(u32, i64)], with_guard: bool) -> String {
-    #[derive(Serialize)]
-    struct Check {
-        id: u32,
-        created_at: i64,
+/// A visible, windowed process as seen by the enforcement scan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScannedApp {
+    pub id: u32,
+    pub created_at: i64,
+    pub name: String,
+    pub path: Option<String>,
+    pub title: Option<String>,
+    pub trusted_browser: bool,
+}
+
+/// Result of asking an app's main window to close. `requested == false`
+/// means the process disappeared, no visible window was found, or the close
+/// request could not be delivered; such instances are not tracked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CloseRequest {
+    pub requested: bool,
+    pub placement: Option<WindowPlacement>,
+}
+
+impl CloseRequest {
+    pub fn skipped() -> Self {
+        Self {
+            requested: false,
+            placement: None,
+        }
     }
-    let checks: Vec<Check> = identities
-        .iter()
-        .map(|(id, created_at)| Check {
-            id: *id,
-            created_at: *created_at,
-        })
-        .collect();
-    let checks_json = serde_json::to_string(&checks).unwrap_or_else(|_| "[]".to_string());
-    let guard = if with_guard { SESSION_GUARD } else { "" };
-    format!(
-        "{guard}\n$ChecksJson = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{}')); $checks = @((ConvertFrom-Json -InputObject $ChecksJson)); $gone = @(); foreach ($c in $checks) {{ try {{ $p = Get-Process -Id $c.id -ErrorAction Stop; if ($p.StartTime.ToFileTimeUtc() -ne $c.created_at) {{ $gone += $c }} }} catch {{ $gone += $c }} }}; ConvertTo-Json -InputObject @($gone) -Compress",
-        base64_encode(checks_json.as_bytes())
-    )
+}
+
+#[derive(Debug)]
+pub enum RunnerError {
+    SessionInactive,
+    Failed(String),
+}
+
+pub enum EnforcementOutcome {
+    Completed,
+    SessionInactive,
+}
+
+/// Operations the enforcement loop needs from the platform. The desktop
+/// runner re-validates the persisted focus session before every operation;
+/// the teardown runner only confirms process exits without closing anything.
+pub trait EnforcementRunner {
+    fn scan(&mut self, exempt_browsers: bool) -> Result<Vec<ScannedApp>, RunnerError>;
+    fn request_close(&mut self, id: u32, created_at: i64) -> Result<CloseRequest, RunnerError>;
+    fn terminate(&mut self, id: u32, created_at: i64) -> Result<bool, RunnerError>;
+    fn confirm_exits(&mut self, identities: &[(u32, i64)]) -> Result<Vec<(u32, i64)>, RunnerError>;
+}
+
+/// Direct Win32 runner with no session guard; wrap it with the session check
+/// in the desktop app or use it read-only for teardown reconciliation.
+#[cfg(windows)]
+pub struct Win32Runner;
+
+#[cfg(windows)]
+impl EnforcementRunner for Win32Runner {
+    fn scan(&mut self, exempt_browsers: bool) -> Result<Vec<ScannedApp>, RunnerError> {
+        crate::win32::list_windowed_processes(exempt_browsers).map_err(RunnerError::Failed)
+    }
+
+    fn request_close(&mut self, id: u32, created_at: i64) -> Result<CloseRequest, RunnerError> {
+        Ok(crate::win32::request_close(id, created_at))
+    }
+
+    fn terminate(&mut self, id: u32, created_at: i64) -> Result<bool, RunnerError> {
+        Ok(crate::win32::terminate(id, created_at))
+    }
+
+    fn confirm_exits(&mut self, identities: &[(u32, i64)]) -> Result<Vec<(u32, i64)>, RunnerError> {
+        Ok(crate::win32::confirm_process_exits(identities))
+    }
+}
+
+#[cfg(not(windows))]
+pub struct Win32Runner;
+
+#[cfg(not(windows))]
+impl EnforcementRunner for Win32Runner {
+    fn scan(&mut self, _exempt_browsers: bool) -> Result<Vec<ScannedApp>, RunnerError> {
+        Ok(Vec::new())
+    }
+
+    fn request_close(&mut self, _id: u32, _created_at: i64) -> Result<CloseRequest, RunnerError> {
+        Ok(CloseRequest::skipped())
+    }
+
+    fn terminate(&mut self, _id: u32, _created_at: i64) -> Result<bool, RunnerError> {
+        Ok(false)
+    }
+
+    fn confirm_exits(
+        &mut self,
+        _identities: &[(u32, i64)],
+    ) -> Result<Vec<(u32, i64)>, RunnerError> {
+        Ok(Vec::new())
+    }
 }
 
 /// Confirm exits for the given pending identities in one runner pass:
 /// gone instances are removed from `pending` and recorded in `closed`;
 /// instances still alive stay pending and are not recorded. Returns how
 /// many exits were confirmed.
-#[cfg(windows)]
 pub fn confirm_pending_exits(
     pending: &mut PendingProcesses,
     closed_apps: &mut Vec<ClosedApp>,
     identities: &[(u32, i64)],
-    with_guard: bool,
-    runner: &mut dyn PowerShellRunner,
+    runner: &mut dyn EnforcementRunner,
 ) -> Result<usize, RunnerError> {
     if identities.is_empty() {
         return Ok(0);
     }
-    #[derive(Deserialize)]
-    struct Gone {
-        id: u32,
-        created_at: i64,
-    }
-    let script = exit_check_script(identities, with_guard);
-    let output = runner.run(&script)?;
-    if !output.status.success() {
-        return Err(RunnerError::Failed(
-            "PowerShell could not confirm process exits.".to_string(),
-        ));
-    }
-    let gone: Vec<Gone> = serde_json::from_slice(&output.stdout).map_err(|_| {
-        RunnerError::Failed("PowerShell returned an invalid exit check.".to_string())
-    })?;
+    let gone = runner.confirm_exits(identities)?;
     let mut confirmed = 0;
-    for entry in gone {
-        if let Some(close) = pending.remove(&(entry.id, entry.created_at)) {
+    for identity in gone {
+        if let Some(close) = pending.remove(&identity) {
             record_closed_app(
                 closed_apps,
                 ClosedApp {
                     name: close.name,
                     path: close.path,
                     title: close.title,
+                    placement: close.placement,
                 },
             );
             confirmed += 1;
@@ -192,29 +271,6 @@ pub fn unix_now() -> u64 {
         .as_secs()
 }
 
-fn base64_encode(bytes: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut output = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let a = chunk[0] as usize;
-        let b = chunk.get(1).copied().unwrap_or(0) as usize;
-        let c = chunk.get(2).copied().unwrap_or(0) as usize;
-        output.push(TABLE[a >> 2] as char);
-        output.push(TABLE[((a & 0x03) << 4) | (b >> 4)] as char);
-        output.push(if chunk.len() > 1 {
-            TABLE[((b & 0x0f) << 2) | (c >> 6)] as char
-        } else {
-            '='
-        });
-        output.push(if chunk.len() > 2 {
-            TABLE[c & 0x3f] as char
-        } else {
-            '='
-        });
-    }
-    output
-}
-
 fn normalized_allowed_apps(allowed_apps: &[String]) -> Vec<String> {
     allowed_apps
         .iter()
@@ -229,18 +285,36 @@ fn normalized_allowed_apps(allowed_apps: &[String]) -> Vec<String> {
         .collect()
 }
 
-fn encoded_allowed_apps(allowed_apps: &[String]) -> String {
-    let allowed_json = serde_json::to_string(&normalized_allowed_apps(allowed_apps))
-        .unwrap_or_else(|_| "[]".to_string());
-    base64_encode(allowed_json.as_bytes())
-}
+/// Only visible desktop applications are managed. Services and background
+/// processes are deliberately excluded because they cannot receive WM_CLOSE.
+/// Creation time identifies a specific process instance so a recycled PID is
+/// never mistaken for the process that was classified.
+const PROTECTED_PROCESS_NAMES: &[&str] = &[
+    "explorer.exe",
+    "applicationframehost.exe",
+    "prodblock.exe",
+    "zanshin.exe",
+    "taskmgr.exe",
+    "powershell.exe",
+    "pwsh.exe",
+    "conhost.exe",
+    "windowsterminal.exe",
+    "sihost.exe",
+    "startmenuexperiencehost.exe",
+    "shellexperiencehost.exe",
+    "searchhost.exe",
+    "textinputhost.exe",
+    "lockapp.exe",
+    "dwm.exe",
+    "winlogon.exe",
+    "csrss.exe",
+    "services.exe",
+    "lsass.exe",
+    "smss.exe",
+    "system",
+    "registry",
+];
 
-const MAX_ENFORCEMENT_SCRIPT_LENGTH: usize = 28_000;
-
-// Only visible desktop applications are managed. Services and background
-// processes are deliberately excluded because they cannot receive WM_CLOSE.
-// StartTime identifies a specific process instance so a recycled PID is never
-// mistaken for the process that was classified.
 /// Browsers that carry the website session and have supported Focus
 /// Guard website enforcement (Chrome and Edge only). When an activity
 /// allows websites, exempting the browser from app enforcement lets the
@@ -249,162 +323,71 @@ const MAX_ENFORCEMENT_SCRIPT_LENGTH: usize = 28_000;
 /// connected, and applied to the profile in use.
 pub(crate) const BROWSER_CARRIER_EXEMPTIONS: &[&str] = &["chrome.exe", "msedge.exe"];
 
-const LIST_SCRIPT: &str = r#"
-      [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
-      $allowed = @((ConvertFrom-Json -InputObject $AllowedJson) | ForEach-Object { ([string]$_).ToLowerInvariant() })
-      $exempt = @((ConvertFrom-Json -InputObject $ExemptJson) | ForEach-Object { ([string]$_).ToLowerInvariant() })
-      $protected = @('explorer.exe','prodblock.exe','zanshin.exe','taskmgr.exe','powershell.exe','pwsh.exe','conhost.exe','windowsterminal.exe','sihost.exe','startmenuexperiencehost.exe','shellexperiencehost.exe','searchhost.exe','textinputhost.exe','lockapp.exe','dwm.exe','winlogon.exe','csrss.exe','services.exe','lsass.exe','smss.exe','system','registry')
-      $items = Get-Process | Where-Object { $_.MainWindowHandle -ne 0 -and $_.Id -ne $PID } | ForEach-Object {
-        try {
-          $created = [long]$_.StartTime.ToFileTimeUtc()
-          try { $path = $_.Path } catch { $path = $null }
-          try { $title = $_.MainWindowTitle } catch { $title = $null }
-          $name = ($_.ProcessName + '.exe').ToLowerInvariant()
-          $trustedBrowser = $false
-          if ($name -in $exempt -and $path) {
-            try {
-              $signature = Get-AuthenticodeSignature -LiteralPath $path
-              $publisher = $signature.SignerCertificate.Subject
-              if ($signature.Status -eq 'Valid') {
-                $trustedBrowser = (
-                  ($name -eq 'chrome.exe' -and $publisher -like '*CN=Google LLC*') -or
-                  ($name -eq 'msedge.exe' -and $publisher -like '*CN=Microsoft Corporation*')
-                )
-              }
-            } catch { }
-          }
-          [pscustomobject]@{ id = [int]$_.Id; created_at = $created; name = $name; path = $path; title = $title; trusted_browser = $trustedBrowser }
-        } catch { }
-      } | Where-Object { $_ -and $_.name -notin $allowed -and $_.name -notin $protected -and -not $_.trusted_browser }
-      ConvertTo-Json -InputObject @($items) -Compress
-    "#;
-
-pub fn scan_script_with_exemptions(allowed_apps: &[String], exempt_browsers: bool) -> String {
-    let exempt_json = if exempt_browsers {
-        serde_json::to_string(BROWSER_CARRIER_EXEMPTIONS).unwrap_or_else(|_| "[]".to_string())
-    } else {
-        "[]".to_string()
-    };
-    format!(
-        "$AllowedJson = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{}')); $ExemptJson = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{}')); {}",
-        encoded_allowed_apps(allowed_apps),
-        base64_encode(exempt_json.as_bytes()),
-        LIST_SCRIPT
-    )
-}
-
-pub fn policy_fits_enforcement_transport_with_exemptions(
-    allowed_apps: &[String],
-    exempt_browsers: bool,
-) -> bool {
-    scan_script_with_exemptions(allowed_apps, exempt_browsers).len()
-        <= MAX_ENFORCEMENT_SCRIPT_LENGTH
-}
-
-// Every close/kill helper re-validates the persisted session before acting so
-// an ended, expired, or superseded session cannot still close or kill an app.
-// Exit code 0 means an action may proceed; 10 means the session is no longer
-// the one that authorized this pass.
-#[cfg(windows)]
-const SESSION_GUARD: &str = r#"
-$ErrorActionPreference = 'Stop'
-try {
-  $activeSession = (Get-Content -Raw -LiteralPath $env:ZANSHIN_SESSION_FILE) | ConvertFrom-Json
-  if ($activeSession.session_id -ne $env:ZANSHIN_SESSION_ID) { exit 10 }
-  if ([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() -ge [long]$activeSession.ends_at) { exit 10 }
-} catch { exit 10 }
-"#;
-
-// CloseMainWindow() refuses to act when the main window is disabled by a
-// modal dialog. In that case post WM_CLOSE to an enabled visible top-level
-// window owned by the process (typically the active modal dialog), falling
-// back to any visible top-level window for that process.
-#[cfg(windows)]
-const WINDOW_CLOSE_FALLBACK: &str = r#"
-Add-Type -TypeDefinition @'
-using System;
-using System.Runtime.InteropServices;
-public static class ZanshinWindow {
-    public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
-    [DllImport("user32.dll")] static extern bool EnumWindows(EnumWindowsProc callback, IntPtr lParam);
-    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
-    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hWnd);
-    [DllImport("user32.dll")] static extern bool IsWindowEnabled(IntPtr hWnd);
-    [DllImport("user32.dll", SetLastError = true)] static extern bool PostMessage(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
-    public static bool RequestClose(uint pid) {
-        IntPtr enabled = IntPtr.Zero;
-        IntPtr visible = IntPtr.Zero;
-        EnumWindows(delegate(IntPtr hWnd, IntPtr lParam) {
-            uint owner;
-            GetWindowThreadProcessId(hWnd, out owner);
-            if (owner != pid || !IsWindowVisible(hWnd)) return true;
-            if (IsWindowEnabled(hWnd)) {
-                enabled = hWnd;
-                return false;
-            }
-            if (visible == IntPtr.Zero) visible = hWnd;
-            return true;
-        }, IntPtr.Zero);
-        IntPtr target = enabled != IntPtr.Zero ? enabled : visible;
-        if (target == IntPtr.Zero) return false;
-        return PostMessage(target, 0x0010, IntPtr.Zero, IntPtr.Zero);
+/// Publisher and signed original filename expected for each exempt browser
+/// executable. Matching requires both a valid Authenticode signature from
+/// that publisher and a version resource naming the browser executable, so
+/// another signed binary merely renamed to `chrome.exe`/`msedge.exe` or a
+/// self-signed lookalike is never exempt.
+pub(crate) fn expected_browser_identity(exe_name: &str) -> Option<(&'static str, &'static str)> {
+    match exe_name.to_ascii_lowercase().as_str() {
+        "chrome.exe" => Some(("Google LLC", "chrome.exe")),
+        "msedge.exe" => Some(("Microsoft Corporation", "msedge.exe")),
+        _ => None,
     }
 }
-'@
-"#;
 
-#[cfg(windows)]
-pub(crate) const ENFORCEMENT_TIMEOUT: Duration = Duration::from_secs(15);
-
-pub enum RunnerError {
-    SessionInactive,
-    Failed(String),
-}
-
-pub enum EnforcementOutcome {
-    Completed,
-    SessionInactive,
-}
-
-pub trait PowerShellRunner {
-    fn run(&mut self, script: &str) -> Result<Output, RunnerError>;
-}
-
-#[cfg(windows)]
-pub(crate) fn wait_with_output_timeout(
-    mut child: std::process::Child,
-    timeout: Duration,
-) -> Option<Output> {
-    let stdout = child.stdout.take()?;
-    let (sender, receiver) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let mut reader = std::io::BufReader::new(stdout);
-        let mut buffer = Vec::new();
-        let _ = std::io::Read::read_to_end(&mut reader, &mut buffer);
-        let _ = sender.send(buffer);
-    });
-
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(25));
-            }
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
+pub(crate) fn browser_identity_matches(
+    exe_name: &str,
+    publisher: &str,
+    original_filename: Option<&str>,
+) -> bool {
+    let Some((expected_publisher, expected_filename)) = expected_browser_identity(exe_name) else {
+        return false;
     };
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    let stdout = receiver.recv_timeout(remaining).ok()?;
-    Some(Output {
-        status,
-        stdout,
-        stderr: Vec::new(),
+    publisher.eq_ignore_ascii_case(expected_publisher)
+        && original_filename
+            .is_some_and(|filename| filename.eq_ignore_ascii_case(expected_filename))
+}
+
+#[cfg(windows)]
+pub(crate) fn is_trusted_browser(exe_name: &str, path: &str) -> bool {
+    if expected_browser_identity(exe_name).is_none() {
+        return false;
+    }
+    // Verify the current file contents on every scan: caching by path or by
+    // size/modification time could reuse a stale verdict for a replaced or
+    // touched file, and caching a transient read failure would wrongly keep a
+    // genuine browser untrusted.
+    let exe_name = exe_name.to_ascii_lowercase();
+    crate::win32::verified_file_publisher(Path::new(path)).is_some_and(|publisher| {
+        let original = crate::win32::file_version_string(Path::new(path), "OriginalFilename");
+        browser_identity_matches(&exe_name, &publisher, original.as_deref())
     })
+}
+
+#[cfg(not(windows))]
+pub(crate) fn is_trusted_browser(_exe_name: &str, _path: &str) -> bool {
+    false
+}
+
+fn filter_enforceable_processes(
+    processes: Vec<ScannedApp>,
+    allowed_apps: &[String],
+    exempt_browsers: bool,
+) -> Vec<ScannedApp> {
+    use std::collections::HashSet;
+    let allowed: HashSet<String> = normalized_allowed_apps(allowed_apps).into_iter().collect();
+    processes
+        .into_iter()
+        .filter(|app| {
+            let name = app.name.to_lowercase();
+            !allowed.contains(&name)
+                && !PROTECTED_PROCESS_NAMES.contains(&name.as_str())
+                && !(exempt_browsers
+                    && BROWSER_CARRIER_EXEMPTIONS.contains(&name.as_str())
+                    && app.trusted_browser)
+        })
+        .collect()
 }
 
 #[cfg(windows)]
@@ -414,32 +397,16 @@ pub fn enforce_allowed_apps(
     pending: &mut PendingProcesses,
     closed_apps: &mut Vec<ClosedApp>,
     on_pending_change: &mut dyn FnMut(&PendingProcesses),
-    runner: &mut dyn PowerShellRunner,
+    runner: &mut dyn EnforcementRunner,
 ) -> Result<EnforcementOutcome, String> {
     use std::collections::HashSet;
 
-    #[derive(Deserialize)]
-    struct ProcessInfo {
-        id: u32,
-        created_at: i64,
-        name: String,
-        #[serde(default)]
-        path: Option<String>,
-        #[serde(default)]
-        title: Option<String>,
-    }
-
-    let script = scan_script_with_exemptions(allowed_apps, exempt_browsers);
-    let output = match runner.run(&script) {
-        Ok(output) => output,
+    let scanned = match runner.scan(exempt_browsers) {
+        Ok(processes) => processes,
         Err(RunnerError::SessionInactive) => return Ok(EnforcementOutcome::SessionInactive),
         Err(RunnerError::Failed(message)) => return Err(message),
     };
-    if !output.status.success() {
-        return Err("PowerShell could not scan running apps.".to_string());
-    }
-    let processes: Vec<ProcessInfo> = serde_json::from_slice(&output.stdout)
-        .map_err(|_| "PowerShell returned an invalid app scan.".to_string())?;
+    let processes = filter_enforceable_processes(scanned, allowed_apps, exempt_browsers);
 
     let current: HashSet<(u32, i64)> = processes
         .iter()
@@ -448,13 +415,13 @@ pub fn enforce_allowed_apps(
 
     // Processes that vanished from the visible scan may have exited, or
     // may merely have lost their main window. Confirm exits for all of
-    // them in one script pass; only confirmed instances are recorded.
+    // them; only confirmed instances are recorded.
     let stale: Vec<(u32, i64)> = pending
         .keys()
         .filter(|identity| !current.contains(*identity))
         .copied()
         .collect();
-    match confirm_pending_exits(pending, closed_apps, &stale, true, runner) {
+    match confirm_pending_exits(pending, closed_apps, &stale, runner) {
         Ok(0) => {}
         Ok(_) => on_pending_change(pending),
         Err(RunnerError::SessionInactive) => {
@@ -468,15 +435,8 @@ pub fn enforce_allowed_apps(
         let mut changed = false;
         match pending.entry(identity) {
             std::collections::hash_map::Entry::Vacant(entry) => {
-                let close_script = format!(
-                    "{guard}\ntry {{ $p = Get-Process -Id {pid} -ErrorAction Stop; if ($p.MainWindowHandle -eq 0) {{ exit 1 }}; if ($p.StartTime.ToFileTimeUtc() -ne {created}) {{ exit 1 }}; if ($p.CloseMainWindow()) {{ exit 0 }}; $p.Refresh(); if ($p.HasExited -or $p.MainWindowHandle -eq 0) {{ exit 1 }}; {fallback}\nif ([ZanshinWindow]::RequestClose({pid})) {{ exit 0 }}; exit 1 }} catch {{ exit 1 }}",
-                    guard = SESSION_GUARD,
-                    fallback = WINDOW_CLOSE_FALLBACK,
-                    pid = process.id,
-                    created = process.created_at
-                );
-                match runner.run(&close_script) {
-                    Ok(output) if output.status.success() => {
+                match runner.request_close(process.id, process.created_at) {
+                    Ok(outcome) if outcome.requested => {
                         // A successful close request only starts the grace
                         // period; the recovery record is written once the
                         // process exit is confirmed above.
@@ -488,6 +448,7 @@ pub fn enforce_allowed_apps(
                                 .title
                                 .clone()
                                 .filter(|title| !title.trim().is_empty()),
+                            placement: outcome.placement,
                             kill_sent: false,
                         });
                         changed = true;
@@ -504,26 +465,16 @@ pub fn enforce_allowed_apps(
                     && entry.get().requested_at.elapsed() >= Duration::from_secs(CLOSE_GRACE_SECS);
                 if due {
                     // The same process instance is still a visible, disallowed
-                    // desktop app after its grace period. PID and creation time
-                    // are numeric and never interpolated from user input. The
-                    // entry stays pending until the exit check confirms closure.
-                    // Exit codes: 0 = terminated, 2 = skipped (instance
-                    // replaced or no main window right now), anything
-                    // else = failed. Only a completed kill marks
-                    // kill_sent; skipped/failed attempts stay eligible
-                    // for later enforcement passes.
-                    let kill_script = format!(
-                        "{guard}\ntry {{ $p = Get-Process -Id {pid} -ErrorAction Stop; if ($p.StartTime.ToFileTimeUtc() -ne {created}) {{ exit 2 }}; if ($p.MainWindowHandle -eq 0) {{ exit 2 }}; Stop-Process -Id {pid} -Force -ErrorAction Stop; exit 0 }} catch {{ exit 1 }}",
-                        guard = SESSION_GUARD,
-                        pid = process.id,
-                        created = process.created_at
-                    );
-                    match runner.run(&kill_script) {
-                        Ok(output) if output.status.code() == Some(0) => {
+                    // desktop app after its grace period. The entry stays
+                    // pending until the exit check confirms closure. Only a
+                    // completed kill marks kill_sent; skipped/failed attempts
+                    // stay eligible for later enforcement passes.
+                    match runner.terminate(process.id, process.created_at) {
+                        Ok(true) => {
                             entry.get_mut().kill_sent = true;
                             changed = true;
                         }
-                        Ok(_) => {}
+                        Ok(false) => {}
                         Err(RunnerError::SessionInactive) => {
                             return Ok(EnforcementOutcome::SessionInactive);
                         }
@@ -547,7 +498,7 @@ pub fn enforce_allowed_apps(
     _pending: &mut PendingProcesses,
     _closed_apps: &mut Vec<ClosedApp>,
     _on_pending_change: &mut dyn FnMut(&PendingProcesses),
-    _runner: &mut dyn PowerShellRunner,
+    _runner: &mut dyn EnforcementRunner,
 ) -> Result<EnforcementOutcome, String> {
     Ok(EnforcementOutcome::Completed)
 }
@@ -555,14 +506,17 @@ pub fn enforce_allowed_apps(
 #[cfg(test)]
 mod tests {
     use super::{
-        policy_fits_enforcement_transport_with_exemptions, read_active_session, record_closed_app,
-        scan_script_with_exemptions, write_active_session, ActiveSession, ClosedApp,
-        ReadActiveSessionError,
+        browser_identity_matches, confirm_pending_exits, enforce_allowed_apps,
+        expected_browser_identity, filter_enforceable_processes, is_trusted_browser,
+        read_active_session, record_closed_app, write_active_session, ActiveSession, CloseRequest,
+        ClosedApp, EnforcementRunner, PendingProcesses, RunnerError, ScannedApp, WindowPlacement,
+        CLOSE_GRACE_SECS,
     };
     use crate::activity::Activity;
     use std::{
+        collections::HashMap,
         env, fs,
-        time::{SystemTime, UNIX_EPOCH},
+        time::{Duration, Instant, SystemTime, UNIX_EPOCH},
     };
 
     fn temp_file() -> std::path::PathBuf {
@@ -571,6 +525,78 @@ mod tests {
             .unwrap()
             .as_nanos();
         env::temp_dir().join(format!("zanshin-session-{id}.json"))
+    }
+
+    fn scanned_app(id: u32, name: &str, trusted_browser: bool) -> ScannedApp {
+        ScannedApp {
+            id,
+            created_at: 456,
+            name: name.to_string(),
+            path: Some(format!(r"C:\Apps\{name}")),
+            title: Some("Window".into()),
+            trusted_browser,
+        }
+    }
+
+    struct FakeRunner {
+        scans: Vec<Vec<ScannedApp>>,
+        confirm_gone: bool,
+        close_requested: bool,
+        terminate_succeeds: bool,
+        terminated: Vec<(u32, i64)>,
+        exit_checks: Vec<Vec<(u32, i64)>>,
+    }
+
+    impl FakeRunner {
+        fn new(scans: Vec<Vec<ScannedApp>>) -> Self {
+            Self {
+                scans,
+                confirm_gone: true,
+                close_requested: true,
+                terminate_succeeds: true,
+                terminated: Vec::new(),
+                exit_checks: Vec::new(),
+            }
+        }
+    }
+
+    impl EnforcementRunner for FakeRunner {
+        fn scan(&mut self, _exempt_browsers: bool) -> Result<Vec<ScannedApp>, RunnerError> {
+            if self.scans.is_empty() {
+                Ok(Vec::new())
+            } else {
+                Ok(self.scans.remove(0))
+            }
+        }
+
+        fn request_close(
+            &mut self,
+            _id: u32,
+            _created_at: i64,
+        ) -> Result<CloseRequest, RunnerError> {
+            Ok(CloseRequest {
+                requested: self.close_requested,
+                placement: None,
+            })
+        }
+
+        fn terminate(&mut self, id: u32, created_at: i64) -> Result<bool, RunnerError> {
+            self.terminated.push((id, created_at));
+            Ok(self.terminate_succeeds)
+        }
+
+        fn confirm_exits(
+            &mut self,
+            identities: &[(u32, i64)],
+        ) -> Result<Vec<(u32, i64)>, RunnerError> {
+            let gone = if self.confirm_gone {
+                identities.to_vec()
+            } else {
+                Vec::new()
+            };
+            self.exit_checks.push(gone.clone());
+            Ok(gone)
+        }
     }
 
     #[test]
@@ -608,48 +634,124 @@ mod tests {
         fs::write(&path, b"not json").unwrap();
         assert!(matches!(
             read_active_session(&path),
-            Err(ReadActiveSessionError::Invalid(_))
+            Err(super::ReadActiveSessionError::Invalid(_))
         ));
         let _ = fs::remove_file(path);
     }
 
     #[test]
-    fn rejects_policies_too_large_for_the_command_line() {
-        let small = vec!["zed.exe".to_string()];
-        assert!(policy_fits_enforcement_transport_with_exemptions(
-            &small, false
-        ));
-        assert!(policy_fits_enforcement_transport_with_exemptions(
-            &small, true
-        ));
+    fn browser_publisher_mapping_is_exact() {
+        assert_eq!(
+            expected_browser_identity("chrome.exe"),
+            Some(("Google LLC", "chrome.exe"))
+        );
+        assert_eq!(
+            expected_browser_identity("msedge.exe"),
+            Some(("Microsoft Corporation", "msedge.exe"))
+        );
+        assert_eq!(
+            expected_browser_identity("CHROME.EXE"),
+            Some(("Google LLC", "chrome.exe"))
+        );
+        assert_eq!(expected_browser_identity("firefox.exe"), None);
+        assert_eq!(expected_browser_identity("brave.exe"), None);
+        assert!(!is_trusted_browser("firefox.exe", r"C:\Apps\firefox.exe"));
+        assert!(!is_trusted_browser("chrome.exe", ""));
 
-        let oversized = vec!["a".repeat(40_000)];
-        assert!(!policy_fits_enforcement_transport_with_exemptions(
-            &oversized, false
+        assert!(browser_identity_matches(
+            "msedge.exe",
+            "Microsoft Corporation",
+            Some("msedge.exe")
+        ));
+        assert!(browser_identity_matches(
+            "CHROME.EXE",
+            "Google LLC",
+            Some("chrome.exe")
+        ));
+        // A different Microsoft-signed binary renamed to msedge.exe must not
+        // be exempt, and neither should a binary with no version metadata.
+        assert!(!browser_identity_matches(
+            "msedge.exe",
+            "Microsoft Corporation",
+            Some("notepad.exe")
+        ));
+        assert!(!browser_identity_matches(
+            "msedge.exe",
+            "Microsoft Corporation",
+            None
+        ));
+        assert!(!browser_identity_matches(
+            "msedge.exe",
+            "Google LLC",
+            Some("msedge.exe")
         ));
     }
 
+    #[cfg(windows)]
     #[test]
-    fn browser_exemption_only_applies_when_requested() {
-        let allowed = vec!["zed.exe".to_string()];
+    fn accepts_genuine_installed_edge_when_present() {
+        let candidates = [
+            r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+            r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+        ];
+        let Some(path) = candidates
+            .iter()
+            .find(|candidate| std::path::Path::new(candidate).is_file())
+        else {
+            return;
+        };
+        assert!(is_trusted_browser("msedge.exe", path));
+        assert!(!is_trusted_browser("chrome.exe", path));
+    }
 
-        let without = scan_script_with_exemptions(&allowed, false);
-        let decoded_without = base64_decode_for_test(&without);
-        assert!(!decoded_without.contains("chrome.exe"));
+    #[test]
+    fn filters_enforcement_targets() {
+        let processes = vec![
+            scanned_app(1, "zed.exe", false),
+            scanned_app(2, "chrome.exe", true),
+            scanned_app(3, "msedge.exe", false),
+            scanned_app(4, "firefox.exe", true),
+            scanned_app(5, "explorer.exe", false),
+        ];
+        let allowed = vec!["zed".to_string()];
 
-        let with = scan_script_with_exemptions(&allowed, true);
-        let decoded_with = base64_decode_for_test(&with);
-        assert!(decoded_with.contains("chrome.exe"));
-        assert!(decoded_with.contains("msedge.exe"));
-        assert!(!decoded_with.contains("firefox.exe"));
-        assert!(!decoded_with.contains("brave.exe"));
+        let names = |exempt: bool| -> Vec<String> {
+            filter_enforceable_processes(processes.clone(), &allowed, exempt)
+                .into_iter()
+                .map(|app| app.name)
+                .collect()
+        };
 
-        // The browser list is transported as base64 JSON, but the signature
-        // verification logic is part of the PowerShell script itself.
-        assert!(with.contains("Get-AuthenticodeSignature"));
-        assert!(with.contains("CN=Google LLC"));
-        assert!(with.contains("CN=Microsoft Corporation"));
-        assert!(with.contains("-and -not $_.trusted_browser"));
+        assert_eq!(names(true), vec!["msedge.exe", "firefox.exe"]);
+        assert_eq!(
+            names(false),
+            vec!["chrome.exe", "msedge.exe", "firefox.exe"]
+        );
+    }
+
+    #[test]
+    fn closed_app_json_without_placement_still_deserializes() {
+        let legacy = r#"{"name":"zed.exe","path":"C:\\Apps\\Zed.exe","title":"Zed"}"#;
+        let parsed: ClosedApp = serde_json::from_str(legacy).unwrap();
+        assert_eq!(parsed.placement, None);
+
+        let placement = WindowPlacement {
+            show_cmd: 1,
+            normal_left: 10,
+            normal_top: 20,
+            normal_right: 800,
+            normal_bottom: 600,
+            ..Default::default()
+        };
+        let record = ClosedApp {
+            name: "zed.exe".into(),
+            path: Some(r"C:\Apps\Zed.exe".into()),
+            title: Some("Zed".into()),
+            placement: Some(placement.clone()),
+        };
+        let json = serde_json::to_string(&record).unwrap();
+        let round_trip: ClosedApp = serde_json::from_str(&json).unwrap();
+        assert_eq!(round_trip.placement, Some(placement));
     }
 
     #[test]
@@ -661,6 +763,7 @@ mod tests {
                 name: "zed.exe".into(),
                 path: Some(r"C:\Apps\Zed.exe".into()),
                 title: Some("Zed".into()),
+                placement: None,
             },
         );
         record_closed_app(
@@ -669,6 +772,7 @@ mod tests {
                 name: "zed.exe".into(),
                 path: Some(r"c:\apps\zed.exe".into()),
                 title: Some("Zed — other window".into()),
+                placement: None,
             },
         );
         record_closed_app(
@@ -677,56 +781,55 @@ mod tests {
                 name: "spotify.exe".into(),
                 path: None,
                 title: None,
+                placement: None,
             },
         );
         assert_eq!(closed.len(), 2);
         assert_eq!(closed[0].title.as_deref(), Some("Zed"));
     }
 
+    #[test]
+    fn confirm_pending_exits_records_only_confirmed_instances() {
+        let mut pending: PendingProcesses = HashMap::new();
+        pending.insert(
+            (123, 456),
+            super::PendingClose {
+                requested_at: Instant::now(),
+                name: "zed.exe".into(),
+                path: Some(r"C:\Apps\Zed.exe".into()),
+                title: Some("Zed".into()),
+                placement: None,
+                kill_sent: false,
+            },
+        );
+        let mut closed = Vec::new();
+        let mut runner = FakeRunner::new(Vec::new());
+        runner.confirm_gone = false;
+        assert_eq!(
+            confirm_pending_exits(&mut pending, &mut closed, &[(123, 456)], &mut runner).unwrap(),
+            0
+        );
+        assert_eq!(pending.len(), 1);
+        assert!(closed.is_empty());
+
+        runner.confirm_gone = true;
+        assert_eq!(
+            confirm_pending_exits(&mut pending, &mut closed, &[(123, 456)], &mut runner).unwrap(),
+            1
+        );
+        assert!(pending.is_empty());
+        assert_eq!(closed.len(), 1);
+    }
+
     #[cfg(windows)]
     #[test]
     fn enforcement_records_apps_it_closes() {
-        use super::{enforce_allowed_apps, PendingProcesses, PowerShellRunner, RunnerError};
-        use std::collections::HashMap;
-        use std::process::Output;
-
-        struct FakeRunner {
-            scans: u32,
-        }
-        impl PowerShellRunner for FakeRunner {
-            fn run(&mut self, script: &str) -> Result<Output, RunnerError> {
-                let stdout = if script.contains("CloseMainWindow") {
-                    Vec::new()
-                } else if script.contains("ChecksJson") {
-                    br#"[{"id":123,"created_at":456}]"#.to_vec()
-                } else if script.contains("Get-Process |") {
-                    self.scans += 1;
-                    if self.scans == 1 {
-                        br#"[{"id":123,"created_at":456,"name":"zed.exe","path":"C:\\Apps\\Zed.exe","title":"Zed"}]"#
-                            .to_vec()
-                    } else {
-                        b"[]".to_vec()
-                    }
-                } else {
-                    // Exit-confirmation check succeeds (process gone).
-                    Vec::new()
-                };
-                let base = std::process::Command::new("cmd")
-                    .args(["/C", "exit", "0"])
-                    .output()
-                    .unwrap();
-                Ok(Output {
-                    status: base.status,
-                    stdout,
-                    stderr: Vec::new(),
-                })
-            }
-        }
-
+        let app = scanned_app(123, "zed.exe", false);
+        let mut runner = FakeRunner::new(vec![vec![app], Vec::new()]);
         let mut pending: PendingProcesses = HashMap::new();
         let mut closed = Vec::new();
-        let mut runner = FakeRunner { scans: 0 };
         let mut on_change = |_pending: &PendingProcesses| {};
+
         // First pass only delivers the close request; nothing is recorded
         // as closed yet.
         enforce_allowed_apps(
@@ -740,6 +843,7 @@ mod tests {
         .unwrap();
         assert!(closed.is_empty());
         assert_eq!(pending.len(), 1);
+
         // Second pass: the process is gone from the scan and the exit
         // check confirms it, so the recovery record is written now.
         enforce_allowed_apps(
@@ -755,55 +859,46 @@ mod tests {
             closed,
             vec![ClosedApp {
                 name: "zed.exe".into(),
-                path: Some(r"C:\Apps\Zed.exe".into()),
-                title: Some("Zed".into()),
+                path: Some(r"C:\Apps\zed.exe".into()),
+                title: Some("Window".into()),
+                placement: None,
             }]
         );
     }
 
-    fn base64_decode_for_test(script: &str) -> String {
-        // The exempt list travels base64-encoded like the allowlist; decode
-        // every base64-looking token and search the joined plaintext.
-        fn decode(token: &str) -> Option<Vec<u8>> {
-            let mut table = [255u8; 256];
-            for (i, c) in b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
-                .iter()
-                .enumerate()
-            {
-                table[*c as usize] = i as u8;
-            }
-            let mut out = Vec::new();
-            let bytes: Vec<u8> = token.bytes().collect();
-            let padding = bytes.iter().rev().take_while(|b| **b == b'=').count();
-            for chunk in bytes.chunks(4) {
-                if chunk.len() < 4 {
-                    return None;
-                }
-                let val = |b: u8| if b == b'=' { 0 } else { table[b as usize] } as u32;
-                let n = (val(chunk[0]) << 18)
-                    | (val(chunk[1]) << 12)
-                    | (val(chunk[2]) << 6)
-                    | val(chunk[3]);
-                out.push((n >> 16) as u8);
-                out.push((n >> 8) as u8);
-                out.push(n as u8);
-            }
-            for _ in 0..padding {
-                out.pop();
-            }
-            Some(out)
-        }
-        let mut plain = String::new();
-        for token in
-            script.split(|c: char| !c.is_ascii_alphanumeric() && c != '+' && c != '/' && c != '=')
-        {
-            if token.len() < 8 {
-                continue;
-            }
-            if let Some(bytes) = decode(token) {
-                plain.push_str(&String::from_utf8_lossy(&bytes));
-            }
-        }
-        plain
+    #[cfg(windows)]
+    #[test]
+    fn enforcement_terminates_after_grace_period() {
+        let app = scanned_app(123, "zed.exe", false);
+        let mut runner = FakeRunner::new(vec![vec![app.clone()], vec![app.clone()]]);
+        let mut pending: PendingProcesses = HashMap::new();
+        let mut closed = Vec::new();
+        let mut on_change = |_pending: &PendingProcesses| {};
+
+        enforce_allowed_apps(
+            &[],
+            false,
+            &mut pending,
+            &mut closed,
+            &mut on_change,
+            &mut runner,
+        )
+        .unwrap();
+        assert_eq!(pending.len(), 1);
+        assert!(runner.terminated.is_empty());
+
+        pending.get_mut(&(123, 456)).unwrap().requested_at =
+            Instant::now() - Duration::from_secs(CLOSE_GRACE_SECS + 1);
+        enforce_allowed_apps(
+            &[],
+            false,
+            &mut pending,
+            &mut closed,
+            &mut on_change,
+            &mut runner,
+        )
+        .unwrap();
+        assert_eq!(runner.terminated, vec![(123, 456)]);
+        assert!(pending.get(&(123, 456)).unwrap().kill_sent);
     }
 }

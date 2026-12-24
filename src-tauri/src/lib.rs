@@ -1,5 +1,7 @@
 mod activity;
 mod session;
+#[cfg(windows)]
+mod win32;
 use activity::{Activity, ActivityInput};
 
 pub fn canonicalize_allowed_websites(entries: &[String]) -> Vec<String> {
@@ -39,8 +41,8 @@ struct EnforcementHealth {
 use fs2::FileExt;
 use session::{
     enforce_allowed_apps, new_session_id, read_active_session, unix_now, write_active_session,
-    ActiveSession, ClosedApp, EnforcementOutcome, PowerShellRunner, ReadActiveSessionError,
-    RunnerError,
+    ActiveSession, ClosedApp, EnforcementOutcome, EnforcementRunner, ReadActiveSessionError,
+    RunnerError, ScannedApp, Win32Runner,
 };
 use std::{collections::HashMap, time::Duration};
 use std::{
@@ -350,14 +352,6 @@ fn start_session(
     stored_activity.allowed_websites =
         activity::canonicalize_allowed_websites(&stored_activity.allowed_websites);
 
-    #[cfg(windows)]
-    if !session::policy_fits_enforcement_transport_with_exemptions(
-        &stored_activity.allowed_apps,
-        !stored_activity.allowed_websites.is_empty(),
-    ) {
-        return Err("Allowed apps list is too large to enforce on Windows.".to_string());
-    }
-
     let started_at = unix_now();
     let duration = u64::from(stored_activity.duration_minutes)
         .checked_mul(60)
@@ -430,8 +424,12 @@ struct SessionEnforcementRunner<'a> {
     session_id: &'a str,
 }
 
-impl PowerShellRunner for SessionEnforcementRunner<'_> {
-    fn run(&mut self, script: &str) -> Result<std::process::Output, RunnerError> {
+impl SessionEnforcementRunner<'_> {
+    /// Re-read the persisted focus session while holding the cross-process
+    /// store lock, returning the held lock so the caller keeps the guard for
+    /// the whole platform operation. Once `end_session` can acquire that lock,
+    /// no operation authorized by the ended session can start.
+    fn lock_active_session(&self) -> Result<File, RunnerError> {
         let store_lock = acquire_store_lock(self.app).map_err(|error| {
             RunnerError::Failed(format!("Could not lock session store: {error}"))
         })?;
@@ -446,105 +444,52 @@ impl PowerShellRunner for SessionEnforcementRunner<'_> {
         if active.session_id != self.session_id || active.ends_at <= unix_now() {
             return Err(RunnerError::SessionInactive);
         }
-
-        #[cfg(windows)]
-        {
-            use std::{
-                os::windows::process::CommandExt,
-                process::{Command, Stdio},
-            };
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-            let mut command = Command::new("powershell.exe");
-            command
-                .args(["-NoProfile", "-NonInteractive", "-Command", script])
-                .env("ZANSHIN_SESSION_FILE", &path)
-                .env("ZANSHIN_SESSION_ID", self.session_id)
-                .creation_flags(CREATE_NO_WINDOW)
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null());
-
-            // Spawn while holding the store lock so that once end_session
-            // returns, no helper authorized by the ended session can start.
-            // The lock is released before waiting for PowerShell to finish.
-            let child = command.spawn().map_err(|error| {
-                RunnerError::Failed(format!("PowerShell is unavailable: {error}"))
-            })?;
-            drop(store_lock);
-            session::wait_with_output_timeout(child, session::ENFORCEMENT_TIMEOUT)
-                .ok_or_else(|| RunnerError::Failed("PowerShell enforcement timed out.".to_string()))
-        }
-
-        #[cfg(not(windows))]
-        {
-            let _ = (script, store_lock);
-            Err(RunnerError::SessionInactive)
-        }
+        Ok(store_lock)
     }
 }
 
-/// Runs read-only identity checks with no session guard, for reconciling
-/// pending closures after the session has already ended.
-struct ReadOnlyIdentityRunner<'a> {
-    app: &'a AppHandle,
-}
+impl EnforcementRunner for SessionEnforcementRunner<'_> {
+    fn scan(&mut self, exempt_browsers: bool) -> Result<Vec<ScannedApp>, RunnerError> {
+        let _store_lock = self.lock_active_session()?;
+        Win32Runner.scan(exempt_browsers)
+    }
 
-impl PowerShellRunner for ReadOnlyIdentityRunner<'_> {
-    fn run(&mut self, script: &str) -> Result<std::process::Output, RunnerError> {
-        #[cfg(windows)]
-        {
-            use std::{
-                os::windows::process::CommandExt,
-                process::{Command, Stdio},
-            };
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            let mut command = Command::new("powershell.exe");
-            command
-                .args(["-NoProfile", "-NonInteractive", "-Command", script])
-                .creation_flags(CREATE_NO_WINDOW)
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null());
-            let child = command.spawn().map_err(|error| {
-                RunnerError::Failed(format!("PowerShell is unavailable: {error}"))
-            })?;
-            let _ = self.app;
-            session::wait_with_output_timeout(child, session::ENFORCEMENT_TIMEOUT)
-                .ok_or_else(|| RunnerError::Failed("PowerShell check timed out.".to_string()))
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = (script, self.app);
-            Err(RunnerError::SessionInactive)
-        }
+    fn request_close(
+        &mut self,
+        id: u32,
+        created_at: i64,
+    ) -> Result<session::CloseRequest, RunnerError> {
+        let _store_lock = self.lock_active_session()?;
+        Win32Runner.request_close(id, created_at)
+    }
+
+    fn terminate(&mut self, id: u32, created_at: i64) -> Result<bool, RunnerError> {
+        let _store_lock = self.lock_active_session()?;
+        Win32Runner.terminate(id, created_at)
+    }
+
+    fn confirm_exits(&mut self, identities: &[(u32, i64)]) -> Result<Vec<(u32, i64)>, RunnerError> {
+        let _store_lock = self.lock_active_session()?;
+        Win32Runner.confirm_exits(identities)
     }
 }
 
 fn reconcile_pending_exits(
-    app: &AppHandle,
+    _app: &AppHandle,
     pending: &mut session::PendingProcesses,
     closed: &mut Vec<ClosedApp>,
 ) -> Result<(), String> {
-    #[cfg(windows)]
-    {
-        if pending.is_empty() {
-            return Ok(());
-        }
-        let identities: Vec<(u32, i64)> = pending.keys().copied().collect();
-        let mut runner = ReadOnlyIdentityRunner { app };
-        session::confirm_pending_exits(pending, closed, &identities, false, &mut runner)
-            .map(|_| ())
-            .map_err(|error| match error {
-                RunnerError::SessionInactive => "Process exit checks are unavailable.".to_string(),
-                RunnerError::Failed(message) => message,
-            })
+    if pending.is_empty() {
+        return Ok(());
     }
-    #[cfg(not(windows))]
-    {
-        let _ = (app, pending, closed);
-        Ok(())
-    }
+    let identities: Vec<(u32, i64)> = pending.keys().copied().collect();
+    let mut runner = Win32Runner;
+    session::confirm_pending_exits(pending, closed, &identities, &mut runner)
+        .map(|_| ())
+        .map_err(|error| match error {
+            RunnerError::SessionInactive => "Process exit checks are unavailable.".to_string(),
+            RunnerError::Failed(message) => message,
+        })
 }
 
 /// Confirm exits for everything still pending at a session teardown, then
@@ -760,26 +705,40 @@ fn reopen_closed_apps(app: AppHandle, batch_id: u64) -> Result<ReopenOutcome, St
 
     let mut launched = 0;
     let mut failed: Vec<ClosedApp> = Vec::new();
+    let mut restore_placements: Vec<(u32, session::WindowPlacement)> = Vec::new();
     for entry in &closed {
-        let launched_ok = entry.path.as_deref().is_some_and(|path| {
+        let spawned = entry.path.as_deref().and_then(|path| {
             let path_buf = PathBuf::from(path);
-            path_buf.is_absolute()
+            if !(path_buf.is_absolute()
                 && path_buf
                     .extension()
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
-                && path_buf.is_file()
-                && std::process::Command::new(path_buf)
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .spawn()
-                    .is_ok()
+                && path_buf.is_file())
+            {
+                return None;
+            }
+            std::process::Command::new(path_buf)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .ok()
         });
-        if launched_ok {
+        if let Some(child) = spawned {
             launched += 1;
+            if let Some(placement) = &entry.placement {
+                restore_placements.push((child.id(), placement.clone()));
+            }
         } else {
             failed.push(entry.clone());
         }
+    }
+    // Restore window geometry once the relaunched processes have created
+    // their main windows. Each app is watched on its own background thread so
+    // a slow-starting app never delays the command result or the other apps.
+    #[cfg(windows)]
+    for (pid, placement) in restore_placements {
+        std::thread::spawn(move || win32::restore_window_placement_for_pid(pid, &placement));
     }
 
     // Failures stay eligible for retry or dismissal. Advance the version
@@ -851,7 +810,7 @@ fn start_session_monitor(app: AppHandle) {
             }
 
             // Only hold the session lock while reading or updating the persisted
-            // session; enforcement shells out to PowerShell and can take seconds.
+            // session; enforcement scans processes and can take a moment.
             let active = {
                 let state = app.state::<FocusSessionLock>();
                 let Ok(_guard) = state.0.lock() else {

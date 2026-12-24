@@ -56,6 +56,12 @@ npm run test:extension
 
 Pull requests and pushes to `main` run these checks plus a Windows Tauri application build. See [Windows release checklist](docs/release-checklist.md) for the manual integration checks that CI cannot perform.
 
+## App enforcement (Windows)
+
+App enforcement uses Win32 process and window APIs directly from Rust (no PowerShell). Only visible windowed desktop applications are managed; background processes and UWP/Store apps hosted by `ApplicationFrameHost.exe` are not reliably attributable and are not closed. Processes are identified by PID plus creation time, so a recycled PID is never mistaken for the process that was classified. After the grace period, disallowed apps are terminated; confirmed closures are offered for reopening with their previous window placement restored where the app exposes one.
+
+The `windows` crate is used instead of `sysinfo` because `sysinfo` truncates process start time to seconds (a weaker PID-reuse identity), requires a heavier image-path API, and provides no window-handle or Authenticode support.
+
 ## Browser website enforcement (Windows)
 
 Website enforcement uses the **Zanshin Focus Guard** Manifest V3 extension and a small native messaging host. The extension uses Chromium's Declarative Net Request API; it does not read page contents or browsing history. Chrome and Microsoft Edge are supported. When an activity has allowed websites, Zanshin exempts only validly signed Google Chrome and Microsoft Edge executables from app closing; lookalike executables remain subject to the allowed-app list. The exemption does not prove that website rules are active: Focus Guard must still be installed, connected, and applied to the browser profile in use.

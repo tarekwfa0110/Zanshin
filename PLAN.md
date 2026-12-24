@@ -5,11 +5,14 @@ Ordered by user impact; each phase is shippable on its own.
 
 ## Current state (verified in code)
 
-- App enforcement shells out to PowerShell: a scan script (`LIST_SCRIPT`), a
-  session-guard snippet, an inline C# `EnumWindows`/`PostMessage(WM_CLOSE)`
-  fallback compiled with `Add-Type`, and a kill script — all in
-  `src-tauri/src/session.rs`, transported as base64 JSON (hence the
-  `policy_fits_enforcement_transport` size limit).
+- App enforcement calls Win32 APIs directly from Rust (`src-tauri/src/win32.rs`):
+  a ToolHelp process snapshot + `EnumWindows` scan, `GetProcessTimes`
+  creation-time identity, `PostMessageW(WM_CLOSE)` close requests,
+  `TerminateProcess` after the grace period, and window placement
+  capture/restore on relaunch. The `EnforcementRunner` trait keeps the loop
+  logic and session re-validation in Rust; there is no PowerShell, base64
+  transport, or script-size limit. Browser trust is checked with Authenticode
+  (`WinVerifyTrust` + signer CN).
 - Recommendations are a simple score in `src/App.tsx` (`scoreActivity`):
   proximity to `typical_time` plus a short-duration bonus; top 3 shown.
 - Allowed apps/websites are free-text comma inputs (`src/FormModal.tsx`).
@@ -72,13 +75,13 @@ Allowed-website chips in the prep and activity-detail dialogs are now
 buttons that open the site in the default browser (opener plugin).
 Works during a session because of 0.1.
 
-## Phase 1 — Replace PowerShell enforcement with Win32 APIs (Rust `windows` crate)
+## Phase 1 — Replace PowerShell enforcement with Win32 APIs (Rust `windows` crate) — [x] implemented
 
 Replace every script in `session.rs` with direct Win32 calls from the
-existing enforcement loop. Keep the `PowerShellRunner` trait shape
-(rename to `EnforcementRunner`) so loop logic/grace handling is untouched;
-delete `scan_script`, base64 transport, `SESSION_GUARD`, `Add-Type`
-snippet, and the 28,000-char transport limit.
+existing enforcement loop. Keep the runner trait shape
+(renamed to `EnforcementRunner`) so loop logic/grace handling is untouched;
+`scan_script`, base64 transport, `SESSION_GUARD`, the `Add-Type` snippet,
+and the 28,000-char transport limit are deleted.
 
 | Need today (PowerShell) | Win32 API |
 |---|---|
@@ -94,10 +97,18 @@ snippet, and the 28,000-char transport limit.
 Notes: prefer the `windows` crate (safe wrappers) over raw `windows-sys`
 where possible; all `unsafe` blocks get a `// SAFETY:` comment. UWP/Store
 apps whose image name is `ApplicationFrameHost.exe` are a known limitation
-— document it; activation via `IApplicationActivationManager` is a
-later enhancement. Expected wins: no console flashes, no 15s PowerShell
+— documented in the README; activation via `IApplicationActivationManager`
+is a later enhancement. Expected wins: no console flashes, no 15s PowerShell
 timeouts, faster scans (timer-friendly), no script-size limits, works if
 PowerShell is restricted by policy.
+
+Decision: the `sysinfo` crate was evaluated and not adopted for Phase 1.
+On Windows it resolves image paths via `GetModuleFileNameExW` (needs more
+access than `PROCESS_QUERY_LIMITED_INFORMATION` + `QueryFullProcessImageNameW`),
+exposes process start time only in whole seconds (weaker PID-reuse identity
+than `GetProcessTimes` FILETIME ticks), and offers no window-handle or
+Authenticode APIs. The `windows` crate is used directly for the needed
+Win32 surface.
 
 ## Phase 2 — Pickers instead of typing (apps & websites dropdowns)
 
