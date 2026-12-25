@@ -45,6 +45,12 @@
       "../extension/popup.html": "extension/popup.html",
       "../extension/popup.js": "extension/popup.js",
       "../extension/popup.css": "extension/popup.css",
+      "../extension-firefox/manifest.json": "extension-firefox/manifest.json",
+      "../extension-firefox/service-worker.js": "extension-firefox/service-worker.js",
+      "../extension-firefox/rules.js": "extension-firefox/rules.js",
+      "../extension-firefox/popup.html": "extension-firefox/popup.html",
+      "../extension-firefox/popup.js": "extension-firefox/popup.js",
+      "../extension-firefox/popup.css": "extension-firefox/popup.css",
       "../scripts/install-native-host.ps1": "scripts/install-native-host.ps1",
       "../scripts/uninstall-native-host.ps1": "scripts/uninstall-native-host.ps1"
     },
@@ -56,6 +62,14 @@
       "nsis": {
         "installMode": "currentUser"
       }
+    }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDg2QjJEQTQ5OEIxODBCMjEKUldRaEN4aUxTZHF5aHN3bXdLdlpTSVBqVzBmRXhPejR0MlF6d3d4ZE5ERWNpaE5lVWlQRWhpcFQK",
+      "endpoints": [
+        "https://github.com/tarekwfa0110/Zanshin/releases/latest/download/latest.json"
+      ]
     }
   }
 }

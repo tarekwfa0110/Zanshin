@@ -1046,6 +1046,16 @@ async fn register_native_host(
 }
 
 #[tauri::command]
+async fn register_firefox_host() -> Result<integration::IntegrationStatus, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let current_exe = std::env::current_exe().ok();
+        integration::register_firefox_host(current_exe.as_deref())
+    })
+    .await
+    .map_err(|error| format!("Could not register Firefox native host: {error}"))?
+}
+
+#[tauri::command]
 fn enforcement_supported() -> bool {
     cfg!(windows)
 }
@@ -2183,6 +2193,7 @@ pub fn run() {
             }
         }))
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
@@ -2277,6 +2288,7 @@ pub fn run() {
             set_autostart_enabled,
             get_integration_status,
             register_native_host,
+            register_firefox_host,
             enforcement_supported,
             get_enforcement_health,
             get_pending_closures,

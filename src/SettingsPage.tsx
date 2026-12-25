@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { check, type Update } from "@tauri-apps/plugin-updater";
 import { DEFAULT_SETTINGS, type Settings } from "./Settings";
 
 type SettingsPageProps = {
@@ -16,6 +17,11 @@ export default function SettingsPage({ onOpenOnboarding }: SettingsPageProps) {
   const [autostartAvailable, setAutostartAvailable] = useState(true);
   const [autostartBusy, setAutostartBusy] = useState(false);
   const [protectedDraft, setProtectedDraft] = useState("");
+  const [updateStatus, setUpdateStatus] = useState<string | null>(null);
+  const [updateError, setUpdateError] = useState<string | null>(null);
+  const [isCheckingUpdate, setIsCheckingUpdate] = useState(false);
+  const [isInstallingUpdate, setIsInstallingUpdate] = useState(false);
+  const [availableUpdate, setAvailableUpdate] = useState<Update | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -67,6 +73,53 @@ export default function SettingsPage({ onOpenOnboarding }: SettingsPageProps) {
       setError(String(saveError));
     } finally {
       setIsSaving(false);
+    }
+  };
+
+  const checkForUpdates = async () => {
+    setUpdateError(null);
+    setUpdateStatus("Checking for updates...");
+    setIsCheckingUpdate(true);
+    if (availableUpdate) {
+      await availableUpdate.close().catch(() => {});
+      setAvailableUpdate(null);
+    }
+    try {
+      const update = await check();
+      if (!update) {
+        setUpdateStatus("Zanshin is up to date.");
+      } else {
+        setAvailableUpdate(update);
+        setUpdateStatus(`Zanshin ${update.version} is available.`);
+      }
+    } catch (checkError) {
+      setUpdateStatus(null);
+      setUpdateError(String(checkError));
+    } finally {
+      setIsCheckingUpdate(false);
+    }
+  };
+
+  const installUpdate = async () => {
+    if (!availableUpdate) return;
+    setUpdateError(null);
+    setIsInstallingUpdate(true);
+    setUpdateStatus("Downloading update...");
+    try {
+      await availableUpdate.downloadAndInstall((event) => {
+        if (event.event === "Started") {
+          setUpdateStatus("Downloading update...");
+        } else if (event.event === "Finished") {
+          setUpdateStatus("Installing update...");
+        }
+      });
+      setAvailableUpdate(null);
+      setUpdateStatus("Update installed. Restart Zanshin if it does not reopen automatically.");
+    } catch (installError) {
+      setUpdateStatus(null);
+      setUpdateError(String(installError));
+    } finally {
+      setIsInstallingUpdate(false);
     }
   };
 
@@ -205,6 +258,50 @@ export default function SettingsPage({ onOpenOnboarding }: SettingsPageProps) {
             onChange={(event) => update("notify_blocked_apps", event.target.checked)}
           />
         </label>
+      </section>
+
+      <section className="panel settings-panel" aria-label="Application updates">
+        <h2>Updates</h2>
+        <div className="field-row">
+          <span>
+            <b>Check for updates</b>
+            <small>Downloads signed updates from the release feed configured for this build.</small>
+          </span>
+          <button
+            type="button"
+            className="btn"
+            disabled={isCheckingUpdate || isInstallingUpdate}
+            onClick={() => void checkForUpdates()}
+          >
+            {isCheckingUpdate ? "Checking..." : "Check for updates"}
+          </button>
+        </div>
+        {availableUpdate && (
+          <div className="field-row">
+            <span>
+              <b>Version {availableUpdate.version}</b>
+              {availableUpdate.body && <small>{availableUpdate.body}</small>}
+            </span>
+            <button
+              type="button"
+              className="btn"
+              disabled={isInstallingUpdate}
+              onClick={() => void installUpdate()}
+            >
+              {isInstallingUpdate ? "Installing..." : "Install update"}
+            </button>
+          </div>
+        )}
+        {updateStatus && (
+          <p role="status" className="field-note">
+            {updateStatus}
+          </p>
+        )}
+        {updateError && (
+          <p role="alert" className="callout alert">
+            {updateError}
+          </p>
+        )}
       </section>
 
       <section className="panel settings-panel" aria-label="Startup settings">

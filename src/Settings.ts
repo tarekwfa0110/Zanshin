@@ -36,6 +36,7 @@ export type IntegrationStatus = {
   host_executable_path: string | null;
   native_host_dir: string | null;
   extension_dir: string | null;
+  firefox_extension_dir: string | null;
   install_script_path: string | null;
   registered_extension_ids: string[];
   last_connection_at: number | null;

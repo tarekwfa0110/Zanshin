@@ -1,0 +1,28 @@
+{
+  "manifest_version": 3,
+  "name": "Zanshin Focus Guard",
+  "version": "0.1.0",
+  "description": "Enforces the active Zanshin focus session's website allowlist.",
+  "permissions": [
+    "nativeMessaging",
+    "declarativeNetRequest",
+    "storage",
+    "alarms"
+  ],
+  "background": {
+    "scripts": [
+      "service-worker.js"
+    ],
+    "type": "module"
+  },
+  "action": {
+    "default_title": "Zanshin Focus Guard",
+    "default_popup": "popup.html"
+  },
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "zanshin-focus-guard@zanshin.local",
+      "strict_min_version": "113.0"
+    }
+  }
+}

@@ -16,7 +16,9 @@ pub const BROWSER_CHROME: &str = "Chrome";
 pub const BROWSER_EDGE: &str = "Edge";
 pub const BROWSER_BRAVE: &str = "Brave";
 pub const BROWSER_OPERA: &str = "Opera";
+pub const BROWSER_ARC: &str = "Arc";
 pub const BROWSER_FIREFOX: &str = "Firefox";
+pub const FIREFOX_ADDON_ID: &str = "zanshin-focus-guard@zanshin.local";
 
 const CHROMIUM_BROWSER_KEYS: &[(&str, &str)] = &[
     (
@@ -35,9 +37,14 @@ const CHROMIUM_BROWSER_KEYS: &[(&str, &str)] = &[
         BROWSER_OPERA,
         r"Software\Opera Software\Opera Stable\NativeMessagingHosts\com.tarek.zanshin",
     ),
+    (
+        BROWSER_ARC,
+        r"Software\ArcBrowser\Arc\NativeMessagingHosts\com.tarek.zanshin",
+    ),
 ];
 
 const FIREFOX_KEY: &str = r"Software\Mozilla\NativeMessagingHosts\com.tarek.zanshin";
+const FIREFOX_MANIFEST_FILE: &str = "com.tarek.zanshin.firefox.json";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct BrowserRegistration {
@@ -55,6 +62,7 @@ pub struct IntegrationStatus {
     pub host_executable_path: Option<String>,
     pub native_host_dir: Option<String>,
     pub extension_dir: Option<String>,
+    pub firefox_extension_dir: Option<String>,
     pub install_script_path: Option<String>,
     pub registered_extension_ids: Vec<String>,
     pub last_connection_at: Option<u64>,
@@ -70,10 +78,14 @@ struct LastConnection {
 
 pub fn validate_extension_id(extension_id: &str) -> Result<String, String> {
     let normalized = extension_id.trim().to_ascii_lowercase();
-    if normalized.len() != 32 || !normalized.bytes().all(|byte| (b'a'..=b'p').contains(&byte)) {
+    if !is_chromium_extension_id(&normalized) {
         return Err("Invalid Chromium extension ID: expected 32 letters from a to p.".to_string());
     }
     Ok(normalized)
+}
+
+fn is_chromium_extension_id(value: &str) -> bool {
+    value.len() == 32 && value.bytes().all(|byte| (b'a'..=b'p').contains(&byte))
 }
 
 fn local_app_data() -> Option<PathBuf> {
@@ -130,6 +142,13 @@ pub fn locate_extension_dir(current_exe: Option<&Path>) -> Option<PathBuf> {
     candidate_roots(current_exe)
         .into_iter()
         .map(|root| root.join("extension"))
+        .find(|path| path.join("manifest.json").is_file())
+}
+
+pub fn locate_firefox_extension_dir(current_exe: Option<&Path>) -> Option<PathBuf> {
+    candidate_roots(current_exe)
+        .into_iter()
+        .map(|root| root.join("extension-firefox"))
         .find(|path| path.join("manifest.json").is_file())
 }
 
@@ -250,6 +269,8 @@ pub fn status(current_exe: Option<&Path>) -> IntegrationStatus {
         host_executable_path: host_executable.map(|path| path.display().to_string()),
         native_host_dir: native_host_dir().map(|path| path.display().to_string()),
         extension_dir: locate_extension_dir(current_exe).map(|path| path.display().to_string()),
+        firefox_extension_dir: locate_firefox_extension_dir(current_exe)
+            .map(|path| path.display().to_string()),
         install_script_path: locate_install_script(current_exe)
             .map(|path| path.display().to_string()),
         registered_extension_ids: allowed_ids,
@@ -272,17 +293,29 @@ fn build_chromium_manifest(host_path: &str, ids: &[String]) -> serde_json::Value
     })
 }
 
+fn build_firefox_manifest(host_path: &str, addon_id: &str) -> serde_json::Value {
+    serde_json::json!({
+        "name": HOST_NAME,
+        "description": "Zanshin focus-session website enforcement",
+        "path": host_path,
+        "type": "stdio",
+        "allowed_extensions": [addon_id],
+    })
+}
+
 fn write_allowed_ids(dir: &Path, ids: &[String]) -> Result<(), String> {
     let contents = ids.join("\n");
     fs::write(dir.join("allowed-extension-ids.txt"), contents)
         .map_err(|error| format!("Failed to write allowed extension IDs: {error}"))
 }
 
-pub fn register_native_host(
-    extension_id: &str,
-    current_exe: Option<&Path>,
-) -> Result<IntegrationStatus, String> {
-    let id = validate_extension_id(extension_id)?;
+fn write_manifest(path: &Path, manifest: &serde_json::Value) -> Result<(), String> {
+    let bytes = serde_json::to_vec_pretty(manifest)
+        .map_err(|error| format!("Failed to serialize native host manifest: {error}"))?;
+    crate::write_atomically(path, &bytes)
+}
+
+fn install_host_executable(current_exe: Option<&Path>) -> Result<(PathBuf, PathBuf), String> {
     let source = locate_host_executable(current_exe).ok_or_else(|| {
         "Native host executable not found. Build it with `npm run build:native-host` or install the app."
             .to_string()
@@ -296,22 +329,64 @@ pub fn register_native_host(
         fs::copy(&source, &host_path)
             .map_err(|error| format!("Failed to install native host executable: {error}"))?;
     }
+    Ok((dir, host_path))
+}
 
+/// Write the allowed list plus the Chromium and Firefox manifests, and point
+/// every supported browser's native messaging key at the right manifest.
+fn write_native_host_registration(
+    dir: &Path,
+    host_path: &Path,
+    ids: &[String],
+) -> Result<(), String> {
+    write_allowed_ids(dir, ids)?;
+    let host_path_text = host_path.display().to_string();
+
+    let chromium_ids: Vec<String> = ids
+        .iter()
+        .filter(|id| is_chromium_extension_id(id))
+        .cloned()
+        .collect();
+    if !chromium_ids.is_empty() {
+        let manifest_path = dir.join(format!("{HOST_NAME}.json"));
+        let manifest = build_chromium_manifest(&host_path_text, &chromium_ids);
+        write_manifest(&manifest_path, &manifest)?;
+        let manifest_path_text = manifest_path.display().to_string();
+        for (_, key_path) in CHROMIUM_BROWSER_KEYS {
+            registry_write_string(key_path, &manifest_path_text)?;
+        }
+    }
+
+    let firefox_manifest_path = dir.join(FIREFOX_MANIFEST_FILE);
+    let firefox_manifest = build_firefox_manifest(&host_path_text, FIREFOX_ADDON_ID);
+    write_manifest(&firefox_manifest_path, &firefox_manifest)?;
+    registry_write_string(FIREFOX_KEY, &firefox_manifest_path.display().to_string())
+}
+
+fn push_unique_id(ids: &mut Vec<String>, id: &str) {
+    if !ids.iter().any(|existing| existing == id) {
+        ids.push(id.to_string());
+    }
+}
+
+pub fn register_native_host(
+    extension_id: &str,
+    current_exe: Option<&Path>,
+) -> Result<IntegrationStatus, String> {
+    let id = validate_extension_id(extension_id)?;
+    let (dir, host_path) = install_host_executable(current_exe)?;
     let mut ids = read_allowed_ids();
-    if !ids.contains(&id) {
-        ids.push(id);
-    }
-    write_allowed_ids(&dir, &ids)?;
+    push_unique_id(&mut ids, &id);
+    push_unique_id(&mut ids, FIREFOX_ADDON_ID);
+    write_native_host_registration(&dir, &host_path, &ids)?;
+    Ok(status(current_exe))
+}
 
-    let manifest_path = dir.join(format!("{HOST_NAME}.json"));
-    let manifest = build_chromium_manifest(&host_path.display().to_string(), &ids);
-    let manifest_bytes = serde_json::to_vec_pretty(&manifest)
-        .map_err(|error| format!("Failed to serialize native host manifest: {error}"))?;
-    crate::write_atomically(&manifest_path, &manifest_bytes)?;
-    let manifest_path_text = manifest_path.display().to_string();
-    for (_, key_path) in CHROMIUM_BROWSER_KEYS {
-        registry_write_string(key_path, &manifest_path_text)?;
-    }
+pub fn register_firefox_host(current_exe: Option<&Path>) -> Result<IntegrationStatus, String> {
+    let (dir, host_path) = install_host_executable(current_exe)?;
+    let mut ids = read_allowed_ids();
+    push_unique_id(&mut ids, FIREFOX_ADDON_ID);
+    write_native_host_registration(&dir, &host_path, &ids)?;
     Ok(status(current_exe))
 }
 
@@ -480,7 +555,10 @@ fn registry_write_string(_path: &str, _value: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{build_chromium_manifest, extract_allowed_ids, validate_extension_id, HOST_NAME};
+    use super::{
+        build_chromium_manifest, build_firefox_manifest, extract_allowed_ids,
+        validate_extension_id, FIREFOX_ADDON_ID, HOST_NAME,
+    };
 
     #[test]
     fn validates_chromium_extension_ids() {
@@ -524,5 +602,20 @@ mod tests {
             manifest["allowed_origins"][0],
             "chrome-extension://abcdefghijklmnopabcdefghijklmnop/"
         );
+    }
+
+    #[test]
+    fn builds_firefox_manifest_with_addon_id() {
+        let manifest = build_firefox_manifest(
+            r"C:\Users\test\AppData\Local\Zanshin\NativeMessaging\zanshin-native-host.exe",
+            FIREFOX_ADDON_ID,
+        );
+        assert_eq!(manifest["name"], HOST_NAME);
+        assert_eq!(manifest["type"], "stdio");
+        assert_eq!(
+            manifest["allowed_extensions"][0],
+            "zanshin-focus-guard@zanshin.local"
+        );
+        assert!(manifest.get("allowed_origins").is_none());
     }
 }

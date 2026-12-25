@@ -34,7 +34,7 @@ npm run tauri build -- --no-bundle                 # compile the desktop app wit
 npm run tauri build                                # build the app, native host, and Windows installers
 ```
 
-`npm run tauri build` produces both an NSIS setup executable (`bundle/nsis/Zanshin_<version>_x64-setup.exe`) and an MSI (`bundle/msi/Zanshin_<version>_x64_en-US.msi`) under `src-tauri/target/release/`. The installers include `Zanshin.exe`, `zanshin-native-host.exe`, the browser extension files under `extension/`, and host registration scripts under `scripts/`.
+`npm run tauri build` produces both an NSIS setup executable (`bundle/nsis/Zanshin_<version>_x64-setup.exe`) and an MSI (`bundle/msi/Zanshin_<version>_x64_en-US.msi`) under `src-tauri/target/release/`. The installers include `Zanshin.exe`, `zanshin-native-host.exe`, the Chromium extension files under `extension/`, the Firefox variant under `extension-firefox/`, and host registration scripts under `scripts/`.
 
 For development you can also build only the native host:
 
@@ -55,7 +55,7 @@ npm run test:extension
 npm run test:recommender
 ```
 
-Pull requests and pushes to `main` run these checks plus a Windows Tauri application build. See [Windows release checklist](docs/release-checklist.md) for the manual integration checks that CI cannot perform.
+Pull requests and pushes to `main` run these checks plus a Windows Tauri application build. See [Windows release checklist](docs/release-checklist.md) for the manual integration checks that CI cannot perform, and [Releasing Zanshin](docs/releasing.md) for updater signing, Windows Authenticode signing, update-feed publishing, and extension-store submission.
 
 ## App enforcement (Windows)
 
@@ -65,20 +65,22 @@ The `windows` crate is used instead of `sysinfo` because `sysinfo` truncates pro
 
 ## Browser website enforcement (Windows)
 
-Website enforcement uses the **Zanshin Focus Guard** Manifest V3 extension and a small native messaging host. The extension uses Chromium's Declarative Net Request API; it does not read page contents or browsing history. Chrome and Microsoft Edge are supported. When an activity has allowed websites, Zanshin exempts only validly signed Google Chrome and Microsoft Edge executables from app closing; lookalike executables remain subject to the allowed-app list. The exemption does not prove that website rules are active: Focus Guard must still be installed, connected, and applied to the browser profile in use.
+Website enforcement uses the **Zanshin Focus Guard** Manifest V3 extension and a small native messaging host. The extension uses the Declarative Net Request API; it does not read page contents or browsing history. Chrome, Edge, Brave, Opera, and Arc (Chromium builds) and Firefox >= 113 (the `extension-firefox/` event-page variant) are supported. When an activity has allowed websites, Zanshin exempts only validly signed Google Chrome and Microsoft Edge executables from app closing; lookalike executables (and other browsers) remain subject to the allowed-app list. The exemption does not prove that website rules are active: Focus Guard must still be installed, connected, and applied to the browser profile in use.
 
 ### From an installed build
 
 The NSIS installer places everything under `%LOCALAPPDATA%\Zanshin` (the MSI installs under `Program Files\Zanshin` by default):
 
-1. In Chrome, open `chrome://extensions` (or `edge://extensions`), enable Developer mode, and choose **Load unpacked**. Select the installed `extension` folder (for example `%LOCALAPPDATA%\Zanshin\extension`). Copy the extension ID shown by the browser.
+1. In Chrome, open `chrome://extensions` (or `edge://extensions`, `brave://extensions`, `opera://extensions`, `arc://extensions`), enable Developer mode, and choose **Load unpacked**. Select the installed `extension` folder (for example `%LOCALAPPDATA%\Zanshin\extension`). Copy the extension ID shown by the browser.
 2. Register the bundled host for the browser(s) you use:
 
    ```powershell
    & "$env:LOCALAPPDATA\Zanshin\scripts\install-native-host.ps1" -ExtensionId "your-32-character-extension-id"
    ```
 
-   If you use both browsers, pass both IDs: `-ExtensionId @("chrome-id", "edge-id")`. The script locates the installed `zanshin-native-host.exe` automatically. For an MSI install, run the script from `C:\Program Files\Zanshin\scripts`.
+   Pass one ID per Chromium browser/profile you loaded the extension into: `-ExtensionId @("chrome-id", "edge-id")`. The script locates the installed `zanshin-native-host.exe` automatically. For an MSI install, run the script from `C:\Program Files\Zanshin\scripts`.
+
+   For Firefox, in `about:debugging#/runtime/this-firefox` choose **Load Temporary Add-on** and select the `manifest.json` in the installed `extension-firefox` folder (add-on ID `zanshin-focus-guard@zanshin.local`). Temporary add-ons are removed when Firefox restarts; re-load the folder or install a signed build after restarting. The install script (and the onboarding dialog's **Register Firefox host** button) always writes the Firefox native-host registration, with or without Chromium IDs.
 
 3. Restart the browser. The extension popup should show **Connected · no active session** when Zanshin is not running a focus session.
 
@@ -94,7 +96,7 @@ The NSIS installer places everything under `%LOCALAPPDATA%\Zanshin` (the MSI ins
 
 4. Restart the browser.
 
-The installer writes a per-user native messaging registration under HKCU for Chrome and Edge. It does not require administrator privileges. To remove the registration, run `scripts/uninstall-native-host.ps1`.
+The installer writes per-user native messaging registrations under HKCU for Chrome, Edge, Brave, Opera, Arc, and Firefox (Firefox uses a separate manifest with `allowed_extensions` instead of `allowed_origins`). It does not require administrator privileges. To remove the registrations, run `scripts/uninstall-native-host.ps1`. The Firefox variant is generated from `extension/` by `npm run build:firefox-extension`; `npm run test:extension` fails if the committed copy drifts.
 
 During an active session, only the activity's allowed domains (and their subdomains) are permitted for every blocked resource type. An empty website list blocks regular HTTP and HTTPS websites. Browser-internal pages are outside extension network rules. Website rules are session-scoped in the browser and are cleared when the browser closes; on reconnect, the extension reads the persisted Zanshin session and restores the correct rules. The extension also persists the active deadline and clears its rules at expiry or on the next worker start even if the native host is unreachable.
 
@@ -115,6 +117,10 @@ Zanshin stays in the system tray when its window is closed (choose **Quit Zanshi
 During a session you can pause (freezing remaining time and suspending app enforcement), take a 5-minute break that resumes automatically, or extend by 10 or 25 minutes. Ending a paused session is recorded as ended early, never completed. Keyboard shortcuts: `Alt+1`..`Alt+5` switch between Today, Activities, History, Settings, and Diagnostics; `Alt+P` pauses or resumes an active session.
 
 Settings (stored in `settings.json` next to the other data files) control the grace period, extra protected apps, the browser carrier exemption, automatic reopening of apps closed during a session, each notification type, and autostart. The first launch shows a browser-guard onboarding dialog; it and the Diagnostics page report native-host and browser registration status, the last extension connection, enforcement health, and recent enforcement actions. The History page summarizes focus time, completion, and apps closed per activity. Windows notifications are sent from Rust so they also appear while the window is hidden in the tray.
+
+## Updates
+
+Settings → **Check for updates** uses the Tauri updater plugin: it fetches the signed release manifest (`latest.json`) from the GitHub release feed configured in `src-tauri/tauri.conf.json`, verifies the installer signature against the bundled public key, and installs the NSIS update (the app exits and restarts around the install). There is no background auto-check. See [Releasing Zanshin](docs/releasing.md) for key management, artifact signing, and feed publishing.
 
 ## Data storage
 

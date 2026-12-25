@@ -120,8 +120,10 @@ export default function DiagnosticsPage() {
                   ? integration.host_executable_path ?? "Present"
                   : "Missing"}
               </strong>
-              <span>Extension folder</span>
+              <span>Chromium extension folder</span>
               <strong>{integration.extension_dir ?? "Not found"}</strong>
+              <span>Firefox extension folder</span>
+              <strong>{integration.firefox_extension_dir ?? "Not found"}</strong>
               <span>Registered extension IDs</span>
               <strong>
                 {integration.registered_extension_ids.length > 0

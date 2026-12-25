@@ -75,6 +75,7 @@
 .onboarding-step code { font: 400 12px ui-monospace, SFMono-Regular, Menlo, monospace; }
 .path-box { display: block; padding: 8px 10px; border: 1px solid var(--line); background: rgba(255, 253, 247, .75); word-break: break-all; }
 .onboarding-register { display: flex; gap: 10px; align-items: center; }
+.onboarding-step > .btn { margin-top: 10px; }
 .onboarding-register input {
   flex: 1; padding: 9px 12px; border: 1px solid var(--line); border-radius: 2px;
   background: rgba(255, 253, 247, .7); font: 400 12.5px ui-monospace, SFMono-Regular, Menlo, monospace;

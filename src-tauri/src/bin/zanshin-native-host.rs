@@ -52,22 +52,38 @@ fn native_host_dir() -> Result<PathBuf, String> {
         .join("NativeMessaging"))
 }
 
-fn extension_id_from_origin() -> Result<String, String> {
-    let origin = std::env::args()
-        .nth(1)
+fn extension_id_from_args(args: &[String]) -> Result<String, String> {
+    let origin = args
+        .first()
+        .map(|arg| arg.trim())
+        .filter(|arg| !arg.is_empty())
         .ok_or_else(|| "Browser did not provide an extension origin.".to_string())?;
-    let prefix = "chrome-extension://";
-    let id = origin
-        .strip_prefix(prefix)
-        .ok_or_else(|| "Unexpected native messaging origin.".to_string())?
-        .trim_end_matches('/');
-    if id.contains('/') {
-        return Err("Unexpected native messaging origin.".to_string());
+    if let Some(rest) = origin.strip_prefix("chrome-extension://") {
+        let id = rest.trim_end_matches('/');
+        if id.contains('/') {
+            return Err("Unexpected native messaging origin.".to_string());
+        }
+        if id.len() != 32 || !id.bytes().all(|byte| (b'a'..=b'p').contains(&byte)) {
+            return Err("Invalid extension origin.".to_string());
+        }
+        return Ok(id.to_string());
     }
-    if id.len() != 32 || !id.bytes().all(|byte| (b'a'..=b'p').contains(&byte)) {
-        return Err("Invalid extension origin.".to_string());
+
+    // Firefox passes the path of the native messaging manifest as the first
+    // argument and the calling add-on ID as the second.
+    let addon_id = args
+        .get(1)
+        .map(|arg| arg.trim())
+        .filter(|arg| !arg.is_empty())
+        .ok_or_else(|| "Browser did not provide an add-on ID.".to_string())?;
+    if addon_id.len() > 255
+        || addon_id
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control() || ch == '/' || ch == '\\')
+    {
+        return Err("Invalid add-on ID.".to_string());
     }
-    Ok(id.to_string())
+    Ok(addon_id.to_string())
 }
 
 fn verify_extension_registered(id: &str) -> Result<(), String> {
@@ -96,7 +112,8 @@ fn record_connection(extension_id: &str) {
 }
 
 fn verify_extension_origin() -> Result<String, String> {
-    let id = extension_id_from_origin()?;
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let id = extension_id_from_args(&args)?;
     verify_extension_registered(&id)?;
     Ok(id)
 }
@@ -224,5 +241,52 @@ fn main() {
     if let Err(error) = run() {
         eprintln!("{HOST_NAME}: {error}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::extension_id_from_args;
+
+    fn args(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| (*value).to_string()).collect()
+    }
+
+    #[test]
+    fn parses_chromium_extension_origin() {
+        assert_eq!(
+            extension_id_from_args(&args(&[
+                "chrome-extension://lkbplcbpiehlnfogkiajohhngibfjieg/"
+            ]))
+            .unwrap(),
+            "lkbplcbpiehlnfogkiajohhngibfjieg"
+        );
+    }
+
+    #[test]
+    fn parses_firefox_manifest_and_addon_id() {
+        assert_eq!(
+            extension_id_from_args(&args(&[
+                r"C:\Users\test\AppData\Local\Zanshin\NativeMessaging\com.tarek.zanshin.firefox.json",
+                "zanshin-focus-guard@zanshin.local",
+            ]))
+            .unwrap(),
+            "zanshin-focus-guard@zanshin.local"
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_host_arguments() {
+        assert!(extension_id_from_args(&args(&[])).is_err());
+        assert!(extension_id_from_args(&args(&["chrome-extension://short/"])).is_err());
+        assert!(extension_id_from_args(&args(&[
+            "chrome-extension://zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz/"
+        ]))
+        .is_err());
+        assert!(extension_id_from_args(&args(&["chrome-extension://abc/def/"])).is_err());
+        assert!(extension_id_from_args(&args(&["manifest.json"])).is_err());
+        assert!(extension_id_from_args(&args(&["manifest.json", "   "])).is_err());
+        assert!(extension_id_from_args(&args(&["manifest.json", "bad id"])).is_err());
+        assert!(extension_id_from_args(&args(&["manifest.json", "bad/id"])).is_err());
     }
 }

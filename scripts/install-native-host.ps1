@@ -1,19 +1,19 @@
 param(
-    [Parameter(Mandatory = $true)]
-    [string[]]$ExtensionId,
+    [string[]]$ExtensionId = @(),
 
     [string]$HostExecutablePath
 )
 
 $ErrorActionPreference = "Stop"
 $hostName = "com.tarek.zanshin"
+$firefoxAddonId = "zanshin-focus-guard@zanshin.local"
 $installDirectory = Join-Path $env:LOCALAPPDATA "Zanshin\NativeMessaging"
 $hostPath = Join-Path $installDirectory "zanshin-native-host.exe"
 $manifestPath = Join-Path $installDirectory "$hostName.json"
+$firefoxManifestPath = Join-Path $installDirectory "$hostName.firefox.json"
 
-$ids = @($ExtensionId | ForEach-Object { $_.Trim() } | Where-Object { $_ } | Select-Object -Unique)
-if ($ids.Count -eq 0) { throw "Provide at least one extension ID." }
-foreach ($id in $ids) {
+$chromiumIds = @($ExtensionId | ForEach-Object { "$_".Trim() } | Where-Object { $_ } | Select-Object -Unique)
+foreach ($id in $chromiumIds) {
     if ($id -notmatch '^[a-p]{32}$') { throw "Invalid Chromium extension ID: $id" }
 }
 
@@ -39,27 +39,53 @@ $HostExecutablePath = (Resolve-Path -LiteralPath $HostExecutablePath).Path
 
 New-Item -ItemType Directory -Force -Path $installDirectory | Out-Null
 Copy-Item -LiteralPath $HostExecutablePath -Destination $hostPath -Force
-Set-Content -LiteralPath (Join-Path $installDirectory "allowed-extension-ids.txt") -Value $ids -Encoding ascii
+$utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+$allowedIds = @($chromiumIds + @($firefoxAddonId) | Select-Object -Unique)
+Set-Content -LiteralPath (Join-Path $installDirectory "allowed-extension-ids.txt") -Value $allowedIds -Encoding ascii
 
-$manifest = @{
+if ($chromiumIds.Count -gt 0) {
+    $manifest = @{
+        name = $hostName
+        description = "Zanshin focus-session website enforcement"
+        path = $hostPath
+        type = "stdio"
+        allowed_origins = @($chromiumIds | ForEach-Object { "chrome-extension://$_/" })
+    }
+    $manifestJson = $manifest | ConvertTo-Json -Depth 4
+    [System.IO.File]::WriteAllText($manifestPath, $manifestJson, $utf8NoBom)
+
+    $registryPaths = @(
+        "HKCU:\Software\Google\Chrome\NativeMessagingHosts\$hostName",
+        "HKCU:\Software\Microsoft\Edge\NativeMessagingHosts\$hostName",
+        "HKCU:\Software\BraveSoftware\Brave-Browser\NativeMessagingHosts\$hostName",
+        "HKCU:\Software\Opera Software\Opera Stable\NativeMessagingHosts\$hostName",
+        "HKCU:\Software\ArcBrowser\Arc\NativeMessagingHosts\$hostName"
+    )
+    foreach ($registryPath in $registryPaths) {
+        New-Item -Path $registryPath -Force | Out-Null
+        Set-Item -Path $registryPath -Value $manifestPath
+    }
+}
+
+$firefoxManifest = @{
     name = $hostName
     description = "Zanshin focus-session website enforcement"
     path = $hostPath
     type = "stdio"
-    allowed_origins = @($ids | ForEach-Object { "chrome-extension://$_/" })
+    allowed_extensions = @($firefoxAddonId)
 }
-$manifestJson = $manifest | ConvertTo-Json -Depth 4
-[System.IO.File]::WriteAllText($manifestPath, $manifestJson, [System.Text.UTF8Encoding]::new($false))
+$firefoxManifestJson = $firefoxManifest | ConvertTo-Json -Depth 4
+[System.IO.File]::WriteAllText($firefoxManifestPath, $firefoxManifestJson, $utf8NoBom)
+$firefoxRegistryPath = "HKCU:\Software\Mozilla\NativeMessagingHosts\$hostName"
+New-Item -Path $firefoxRegistryPath -Force | Out-Null
+Set-Item -Path $firefoxRegistryPath -Value $firefoxManifestPath
 
-$registryPaths = @(
-    "HKCU:\Software\Google\Chrome\NativeMessagingHosts\$hostName",
-    "HKCU:\Software\Microsoft\Edge\NativeMessagingHosts\$hostName"
-)
-foreach ($registryPath in $registryPaths) {
-    New-Item -Path $registryPath -Force | Out-Null
-    Set-Item -Path $registryPath -Value $manifestPath
+Write-Host "Zanshin Native Messaging host installed."
+if ($chromiumIds.Count -gt 0) {
+    Write-Host "Registered Chromium extension IDs: $($chromiumIds -join ', ')"
+    Write-Host "Chromium browsers: Chrome, Edge, Brave, Opera, Arc."
+} else {
+    Write-Host "No Chromium extension IDs were provided; Chromium browser registrations were left unchanged."
 }
-
-Write-Host "Zanshin Native Messaging host installed for Chrome and Edge."
-Write-Host "Registered extension IDs: $($ids -join ', ')"
+Write-Host "Firefox add-on ID: $firefoxAddonId"
 Write-Host "Restart the browser after loading the extension."

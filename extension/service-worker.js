@@ -1,5 +1,6 @@
 import { createSessionRules } from "./rules.js";
 
+const ext = globalThis.browser ?? globalThis.chrome;
 const NATIVE_HOST = "com.tarek.zanshin";
 const POLL_INTERVAL_MS = 2000;
 const APPLIED_SESSION_KEY = "zanshinAppliedSession";
@@ -20,17 +21,20 @@ function enqueueOperation(operation) {
 }
 
 async function publishStatus(status) {
-  await chrome.storage.local.set({ zanshinStatus: status });
+  await ext.storage.local.set({ zanshinStatus: status });
 }
 
 function createExpiryAlarm(when) {
-  return Promise.resolve(chrome.alarms.create(EXPIRY_ALARM, { when }));
+  return Promise.resolve(ext.alarms.create(EXPIRY_ALARM, { when }));
 }
 
 function clearExpiryAlarm() {
+  if (globalThis.browser) {
+    return globalThis.browser.alarms.clear(EXPIRY_ALARM);
+  }
   return new Promise((resolve, reject) => {
-    chrome.alarms.clear(EXPIRY_ALARM, () => {
-      const error = chrome.runtime.lastError;
+    ext.alarms.clear(EXPIRY_ALARM, () => {
+      const error = ext.runtime.lastError;
       if (error) reject(new Error(error.message));
       else resolve();
     });
@@ -38,7 +42,7 @@ function clearExpiryAlarm() {
 }
 
 async function getAppliedSession() {
-  const stored = await chrome.storage.local.get(APPLIED_SESSION_KEY);
+  const stored = await ext.storage.local.get(APPLIED_SESSION_KEY);
   return stored[APPLIED_SESSION_KEY] || null;
 }
 
@@ -49,16 +53,16 @@ async function clearExpirySchedule() {
 }
 
 async function clearBlockingRules() {
-  const current = await chrome.declarativeNetRequest.getSessionRules();
+  const current = await ext.declarativeNetRequest.getSessionRules();
   if (current.length) {
-    await chrome.declarativeNetRequest.updateSessionRules({
+    await ext.declarativeNetRequest.updateSessionRules({
       removeRuleIds: current.map((rule) => rule.id),
       addRules: [],
     });
   }
   lastAppliedSession = null;
   await clearExpirySchedule();
-  await chrome.storage.local.remove(APPLIED_SESSION_KEY);
+  await ext.storage.local.remove(APPLIED_SESSION_KEY);
 }
 
 function reportExpiryError(error) {
@@ -104,7 +108,7 @@ async function scheduleExpiry(expiresAtMs) {
 async function restorePreviousApply(previous) {
   try {
     if (previous && typeof previous.expiresAt === "number" && previous.expiresAt > Date.now()) {
-      await chrome.storage.local.set({ [APPLIED_SESSION_KEY]: previous });
+      await ext.storage.local.set({ [APPLIED_SESSION_KEY]: previous });
       if (await scheduleExpiry(previous.expiresAt)) return;
     }
     await clearBlockingRules();
@@ -116,7 +120,7 @@ async function restorePreviousApply(previous) {
 async function reconcileExpiry() {
   const applied = await getAppliedSession();
   if (!applied || typeof applied.expiresAt !== "number") {
-    const current = await chrome.declarativeNetRequest.getSessionRules();
+    const current = await ext.declarativeNetRequest.getSessionRules();
     if (current.length) {
       await clearBlockingRules();
       await publishInactiveAfterExpiry();
@@ -172,14 +176,14 @@ async function applySnapshot(snapshot) {
     const rules = createSessionRules(snapshot.allowed_websites || []);
     const previousApplied = await getAppliedSession();
     try {
-      await chrome.storage.local.set({ [APPLIED_SESSION_KEY]: { expiresAt } });
+      await ext.storage.local.set({ [APPLIED_SESSION_KEY]: { expiresAt } });
       if (!(await scheduleExpiry(expiresAt))) {
         await clearBlockingRules();
         await publishInactiveAfterExpiry();
         return;
       }
-      const current = await chrome.declarativeNetRequest.getSessionRules();
-      await chrome.declarativeNetRequest.updateSessionRules({
+      const current = await ext.declarativeNetRequest.getSessionRules();
+      await ext.declarativeNetRequest.updateSessionRules({
         removeRuleIds: current.map((rule) => rule.id),
         addRules: rules,
       });
@@ -220,7 +224,7 @@ function connect() {
   void publishStatus({ connected: false, healthy: false, active: false, error: "Connecting to Zanshin…" });
 
   try {
-    const port = chrome.runtime.connectNative(NATIVE_HOST);
+    const port = ext.runtime.connectNative(NATIVE_HOST);
     nativePort = port;
     isConnecting = false;
 
@@ -236,7 +240,7 @@ function connect() {
     });
 
     port.onDisconnect.addListener(() => {
-      const error = chrome.runtime.lastError?.message || "Native host disconnected.";
+      const error = ext.runtime.lastError?.message || "Native host disconnected.";
       nativePort = null;
       isConnecting = false;
       if (pollTimer) clearInterval(pollTimer);
@@ -275,15 +279,15 @@ function connectWhenReady() {
   void startupReconciliation.finally(connect);
 }
 
-chrome.runtime.onStartup.addListener(connectWhenReady);
-chrome.runtime.onInstalled.addListener(connectWhenReady);
-chrome.alarms.onAlarm.addListener((alarm) => {
+ext.runtime.onStartup.addListener(connectWhenReady);
+ext.runtime.onInstalled.addListener(connectWhenReady);
+ext.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name !== EXPIRY_ALARM) return;
   void enqueueOperation(reconcileExpiry).catch(reportExpiryError);
 });
-chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+ext.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (message?.type === "get_status") {
-    chrome.storage.local.get("zanshinStatus").then(({ zanshinStatus }) => {
+    ext.storage.local.get("zanshinStatus").then(({ zanshinStatus }) => {
       sendResponse(zanshinStatus || { connected: false, healthy: false, active: false });
     });
     return true;

@@ -1,3 +1,4 @@
+const ext = globalThis.browser ?? globalThis.chrome;
 const statusElement = document.querySelector("#status");
 const statusLabel = document.querySelector("#status-label");
 const sessionElement = document.querySelector("#session");
@@ -37,12 +38,12 @@ function updateRemaining() {
   remainingElement.textContent = `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
 }
 
-chrome.runtime.sendMessage({ type: "get_status" }).then(render).catch((error) => {
+ext.runtime.sendMessage({ type: "get_status" }).then(render).catch((error) => {
   render({ connected: false, healthy: false, active: false, error: String(error) });
 });
 setInterval(updateRemaining, 1000);
 
-chrome.storage.onChanged.addListener((changes, areaName) => {
+ext.storage.onChanged.addListener((changes, areaName) => {
   if (areaName === "local" && changes.zanshinStatus) {
     render(changes.zanshinStatus.newValue);
   }

@@ -38,7 +38,9 @@ export default function OnboardingDialog({
     setError(null);
     setMessage(null);
     if (!CHROMIUM_EXTENSION_ID.test(trimmed)) {
-      setError("Enter the 32-character extension ID shown by Edge or Chrome (letters a-p only).");
+      setError(
+        "Enter the 32-character extension ID shown by Chrome, Edge, Brave, Opera, or Arc (letters a-p only).",
+      );
       return;
     }
     setIsRegistering(true);
@@ -48,6 +50,21 @@ export default function OnboardingDialog({
       });
       setStatus(updated);
       setMessage("Native host registered. Restart your browser, then reload the extension.");
+    } catch (registerError) {
+      setError(String(registerError));
+    } finally {
+      setIsRegistering(false);
+    }
+  };
+
+  const registerFirefox = async () => {
+    setError(null);
+    setMessage(null);
+    setIsRegistering(true);
+    try {
+      const updated = await invoke<IntegrationStatus>("register_firefox_host");
+      setStatus(updated);
+      setMessage("Firefox native host registered. Restart Firefox, then reload the add-on.");
     } catch (registerError) {
       setError(String(registerError));
     } finally {
@@ -74,28 +91,42 @@ export default function OnboardingDialog({
       </div>
       <h2>Block distracting websites</h2>
       <p>
-        App blocking works on its own. To enforce each activity&apos;s website allowlist in Chrome
-        and Edge, load the bundled extension and register the native host below.
+        App blocking works on its own. To enforce each activity&apos;s website allowlist in
+        Chromium browsers (Chrome, Edge, Brave, Opera, Arc) or Firefox, load the bundled extension
+        and register the native host below.
       </p>
 
       <div className="onboarding-steps">
         <div className="onboarding-step">
-          <b>1. Load the extension</b>
+          <b>1. Load the extension in a Chromium browser</b>
           <p>
-            Open <code>edge://extensions</code> (or <code>chrome://extensions</code>), turn on
+            Open <code>chrome://extensions</code> (or <code>edge://extensions</code>), turn on
             Developer mode, choose <b>Load unpacked</b>, and select:
           </p>
           <code className="path-box">{status?.extension_dir ?? "Extension folder not found"}</code>
         </div>
         <div className="onboarding-step">
-          <b>2. Register the native host</b>
-          <p>Copy the 32-character ID shown on the extension card and paste it here.</p>
+          <b>2. Load the add-on in Firefox</b>
+          <p>
+            Open <code>about:debugging#/runtime/this-firefox</code>, choose{" "}
+            <b>Load Temporary Add-on</b>, and select <code>manifest.json</code> in:
+          </p>
+          <code className="path-box">
+            {status?.firefox_extension_dir ?? "Firefox extension folder not found"}
+          </code>
+          <p className="field-note">
+            Temporary add-ons are removed when Firefox restarts; re-load the folder or install a
+            signed build after restarting.
+          </p>
+        </div>
+        <div className="onboarding-step">
+          <b>3. Register the native host</b>
           <div className="onboarding-register">
             <input
               type="text"
               value={extensionId}
               spellCheck={false}
-              placeholder="abcdefghijklmnopabcdefghijklmnop"
+              placeholder="Chromium extension ID (32 letters a-p)"
               aria-label="Extension ID"
               onChange={(event) => setExtensionId(event.target.value)}
             />
@@ -105,9 +136,17 @@ export default function OnboardingDialog({
               disabled={isRegistering}
               onClick={() => void register()}
             >
-              {isRegistering ? "Registering..." : "Register"}
+              {isRegistering ? "Registering..." : "Register Chromium"}
             </button>
           </div>
+          <button
+            type="button"
+            className="btn"
+            disabled={isRegistering}
+            onClick={() => void registerFirefox()}
+          >
+            Register Firefox host
+          </button>
           {error && (
             <p role="alert" className="callout alert">
               {error}
@@ -120,7 +159,7 @@ export default function OnboardingDialog({
           )}
         </div>
         <div className="onboarding-step">
-          <b>3. Restart the browser and check connection</b>
+          <b>4. Restart the browser and check connection</b>
           <p>
             The extension popup should show <b>Connected</b>. Current status:
           </p>
