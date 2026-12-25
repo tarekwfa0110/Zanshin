@@ -119,6 +119,8 @@ function App() {
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (!event.altKey || event.ctrlKey || event.metaKey) return;
+      // Navigating mid-save would cancel the editor and drop its result.
+      if (isSubmitting) return;
       const target = event.target as HTMLElement | null;
       if (
         target &&
@@ -163,7 +165,7 @@ function App() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [navigate, activeSession, pauseSession, resumeSession]);
+  }, [navigate, activeSession, pauseSession, resumeSession, isSubmitting]);
 
   // Refresh history and remember the activity that just finished so the
   // recommender does not immediately suggest it again.

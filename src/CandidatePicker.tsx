@@ -189,6 +189,11 @@ export default function CandidatePicker({
             }
           }}
           onKeyDown={handleKeyDown}
+          onBlur={() => {
+            // Commit any un-chipped free text when the field loses focus
+            // (e.g. clicking Save) so typed values are never silently dropped.
+            if (trimmedQuery && !disabled) addValues(query);
+          }}
           placeholder={placeholder}
           disabled={disabled}
           autoComplete="off"

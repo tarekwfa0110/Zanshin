@@ -457,7 +457,7 @@ fn collect_firefox_bookmarks(_out: &mut Vec<(String, String)>) {}
 
 fn merge_website_entries(
     existing_domains: &[String],
-    include_bookmarks: bool,
+    bookmarks: &[(String, String)],
 ) -> Vec<WebsiteCandidate> {
     // domain -> (source_rank, source, title, title_rank)
     let mut merged: HashMap<String, (u8, &'static str, Option<String>, u8)> = HashMap::new();
@@ -498,16 +498,11 @@ fn merge_website_entries(
         push(domain, None, 0, SOURCE_ACTIVITY, &mut merged);
     }
 
-    if include_bookmarks {
-        let mut raw_bookmarks = Vec::new();
-        collect_chrome_bookmarks(&mut raw_bookmarks);
-        collect_firefox_bookmarks(&mut raw_bookmarks);
-        for (url, title) in raw_bookmarks {
-            let Some(domain) = bookmark_domain(&url) else {
-                continue;
-            };
-            push(domain, Some(title), 2, SOURCE_BOOKMARK, &mut merged);
-        }
+    for (url, title) in bookmarks {
+        let Some(domain) = bookmark_domain(url) else {
+            continue;
+        };
+        push(domain, Some(title.clone()), 2, SOURCE_BOOKMARK, &mut merged);
     }
 
     for &(domain, label) in SOURCE_SUGGESTED_WEBSITES {
@@ -984,7 +979,12 @@ mod platform {
         include_bookmarks: bool,
         existing_domains: &[String],
     ) -> Vec<WebsiteCandidate> {
-        merge_website_entries(existing_domains, include_bookmarks)
+        let mut bookmarks = Vec::new();
+        if include_bookmarks {
+            super::collect_chrome_bookmarks(&mut bookmarks);
+            super::collect_firefox_bookmarks(&mut bookmarks);
+        }
+        merge_website_entries(existing_domains, &bookmarks)
     }
 }
 
@@ -1001,7 +1001,12 @@ pub fn website_candidates(
     include_bookmarks: bool,
     existing_domains: &[String],
 ) -> Vec<WebsiteCandidate> {
-    merge_website_entries(existing_domains, include_bookmarks)
+    let mut bookmarks = Vec::new();
+    if include_bookmarks {
+        collect_chrome_bookmarks(&mut bookmarks);
+        collect_firefox_bookmarks(&mut bookmarks);
+    }
+    merge_website_entries(existing_domains, &bookmarks)
 }
 
 #[cfg(test)]
@@ -1077,21 +1082,37 @@ mod tests {
 
     #[test]
     fn merges_websites_with_priority_and_bookmark_titles() {
+        // Bookmarks are injected fixtures so the test never reads browser profiles.
+        let bookmarks = vec![
+            (
+                "https://github.com/org".to_string(),
+                "GitHub (bookmark)".to_string(),
+            ),
+            (
+                "https://example.net/page".to_string(),
+                "Example Net".to_string(),
+            ),
+            ("not a url".to_string(), "Ignored".to_string()),
+        ];
         let candidates = merge_website_entries(
             &["https://GitHub.com/docs".into(), "bad domain".into()],
-            true,
+            &bookmarks,
         );
         let github = candidates
             .iter()
             .find(|candidate| candidate.domain == "github.com")
             .unwrap();
         assert_eq!(github.source, SOURCE_ACTIVITY);
+        assert_eq!(github.title.as_deref(), Some("GitHub (bookmark)"));
+        let example = candidates
+            .iter()
+            .find(|candidate| candidate.domain == "example.net")
+            .unwrap();
+        assert_eq!(example.source, SOURCE_BOOKMARK);
+        assert_eq!(example.title.as_deref(), Some("Example Net"));
         assert!(candidates
             .iter()
             .any(|candidate| candidate.source == SOURCE_SUGGESTED));
-        assert!(candidates
-            .iter()
-            .all(|candidate| candidate.source != SOURCE_BOOKMARK));
     }
 
     #[test]

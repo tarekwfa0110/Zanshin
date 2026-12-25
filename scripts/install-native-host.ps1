@@ -40,6 +40,14 @@ $HostExecutablePath = (Resolve-Path -LiteralPath $HostExecutablePath).Path
 New-Item -ItemType Directory -Force -Path $installDirectory | Out-Null
 Copy-Item -LiteralPath $HostExecutablePath -Destination $hostPath -Force
 $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+if ($chromiumIds.Count -eq 0) {
+    # Firefox-only registration must not drop Chromium IDs registered earlier:
+    # the native host authorizes against this file on every request.
+    $existingAllowedPath = Join-Path $installDirectory "allowed-extension-ids.txt"
+    if (Test-Path -LiteralPath $existingAllowedPath) {
+        $chromiumIds = @(Get-Content -LiteralPath $existingAllowedPath | ForEach-Object { "$_".Trim() } | Where-Object { $_ -match '^[a-p]{32}$' } | Select-Object -Unique)
+    }
+}
 $allowedIds = @($chromiumIds + @($firefoxAddonId) | Select-Object -Unique)
 Set-Content -LiteralPath (Join-Path $installDirectory "allowed-extension-ids.txt") -Value $allowedIds -Encoding ascii
 

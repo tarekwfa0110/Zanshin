@@ -17,26 +17,31 @@ export default function SettingsPage({ onOpenOnboarding }: SettingsPageProps) {
   const [autostartAvailable, setAutostartAvailable] = useState(true);
   const [autostartBusy, setAutostartBusy] = useState(false);
   const [protectedDraft, setProtectedDraft] = useState("");
+  const [hasLoadedSettings, setHasLoadedSettings] = useState(false);
   const [updateStatus, setUpdateStatus] = useState<string | null>(null);
   const [updateError, setUpdateError] = useState<string | null>(null);
   const [isCheckingUpdate, setIsCheckingUpdate] = useState(false);
   const [isInstallingUpdate, setIsInstallingUpdate] = useState(false);
   const [availableUpdate, setAvailableUpdate] = useState<Update | null>(null);
 
+  const loadSettings = async () => {
+    setError(null);
+    setIsLoading(true);
+    try {
+      const loaded = await invoke<Settings>("get_settings");
+      setSettings(loaded);
+      setProtectedDraft(loaded.extra_protected_apps.join(", "));
+      setHasLoadedSettings(true);
+    } catch (loadError) {
+      setError(String(loadError));
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
   useEffect(() => {
     let cancelled = false;
-    invoke<Settings>("get_settings")
-      .then((loaded) => {
-        if (cancelled) return;
-        setSettings(loaded);
-        setProtectedDraft(loaded.extra_protected_apps.join(", "));
-      })
-      .catch((loadError: unknown) => {
-        if (!cancelled) setError(String(loadError));
-      })
-      .finally(() => {
-        if (!cancelled) setIsLoading(false);
-      });
+    void loadSettings();
     invoke<boolean>("get_autostart_enabled")
       .then((enabled) => {
         if (!cancelled) setAutostartEnabled(enabled);
@@ -55,6 +60,7 @@ export default function SettingsPage({ onOpenOnboarding }: SettingsPageProps) {
   };
 
   const handleSave = async () => {
+    if (!hasLoadedSettings) return;
     setError(null);
     setSavedMessage(null);
     setIsSaving(true);
@@ -333,9 +339,19 @@ export default function SettingsPage({ onOpenOnboarding }: SettingsPageProps) {
       </section>
 
       <div className="settings-actions">
-        <button type="button" className="btn" disabled={isSaving} onClick={() => void handleSave()}>
+        <button
+          type="button"
+          className="btn"
+          disabled={isSaving || !hasLoadedSettings}
+          onClick={() => void handleSave()}
+        >
           {isSaving ? "Saving..." : "Save settings"}
         </button>
+        {!hasLoadedSettings && (
+          <button type="button" className="btn" disabled={isLoading} onClick={() => void loadSettings()}>
+            {isLoading ? "Loading..." : "Retry loading settings"}
+          </button>
+        )}
         {savedMessage && (
           <span role="status" className="field-note">
             {savedMessage}
