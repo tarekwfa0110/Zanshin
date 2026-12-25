@@ -120,7 +120,7 @@ Settings (stored in `settings.json` next to the other data files) control the gr
 
 ## Updates
 
-Settings → **Check for updates** uses the Tauri updater plugin: it fetches the signed release manifest (`latest.json`) from the GitHub release feed configured in `src-tauri/tauri.conf.json`, verifies the installer signature against the bundled public key, and installs the NSIS update (the app exits and restarts around the install). There is no background auto-check. See [Releasing Zanshin](docs/releasing.md) for key management, artifact signing, and feed publishing.
+The Tauri updater plugin fetches the signed release manifest (`latest.json`) from the GitHub release feed configured in `src-tauri/tauri.conf.json` and verifies the installer signature against the bundled public key. Zanshin silently checks once at startup and notifies when a new version exists; installing is always a deliberate action from Settings → **Check for updates** (the app exits and restarts around the NSIS install). See [Releasing Zanshin](docs/releasing.md) for key management, artifact signing, and feed publishing.
 
 ## Data storage
 

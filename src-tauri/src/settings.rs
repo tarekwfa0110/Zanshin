@@ -30,6 +30,8 @@ pub struct Settings {
     pub notify_expiry: bool,
     #[serde(default = "default_true")]
     pub notify_blocked_apps: bool,
+    #[serde(default = "default_true")]
+    pub notify_updates: bool,
     #[serde(default)]
     pub extra_protected_apps: Vec<String>,
     #[serde(default)]
@@ -46,6 +48,7 @@ impl Default for Settings {
             notify_five_minute_warning: true,
             notify_expiry: true,
             notify_blocked_apps: true,
+            notify_updates: true,
             extra_protected_apps: Vec::new(),
             onboarding_completed: false,
         }
@@ -154,6 +157,7 @@ mod tests {
             notify_five_minute_warning: false,
             notify_expiry: false,
             notify_blocked_apps: false,
+            notify_updates: false,
             extra_protected_apps: vec!["obs64.exe".into()],
             onboarding_completed: true,
         };
@@ -171,6 +175,7 @@ mod tests {
         assert_eq!(loaded.grace_period_secs, 10);
         assert!(loaded.browser_exemption_enabled);
         assert!(loaded.notify_session_start);
+        assert!(loaded.notify_updates);
         assert!(!loaded.auto_reopen_closed_apps);
         let _ = fs::remove_file(path);
     }

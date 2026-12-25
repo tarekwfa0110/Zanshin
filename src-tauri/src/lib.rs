@@ -97,6 +97,7 @@ use std::{
 };
 use tauri::{AppHandle, Manager, State, WindowEvent};
 use tauri_plugin_autostart::ManagerExt;
+use tauri_plugin_updater::UpdaterExt;
 
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -2266,6 +2267,37 @@ pub fn run() {
             }
             restore_session_violations(app.handle());
             start_session_monitor(app.handle().clone());
+            // One silent update check per launch; failures (e.g. no release
+            // feed published yet) are logged, never surfaced. Installing
+            // stays a deliberate action in Settings.
+            {
+                let handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    match handle.updater() {
+                        Ok(updater) => match updater.check().await {
+                            Ok(Some(update)) => {
+                                let updates_enabled = settings_file(&handle)
+                                    .and_then(|path| settings::load_from_path(&path))
+                                    .map(|loaded| loaded.notify_updates)
+                                    .unwrap_or(true);
+                                if updates_enabled {
+                                    notify::notify(
+                                        &handle,
+                                        "Zanshin update available",
+                                        &format!(
+                                            "Version {} is available. Open Settings to install it.",
+                                            update.version
+                                        ),
+                                    );
+                                }
+                            }
+                            Ok(None) => {}
+                            Err(error) => eprintln!("Update check failed: {error}"),
+                        },
+                        Err(error) => eprintln!("Updater unavailable: {error}"),
+                    }
+                });
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

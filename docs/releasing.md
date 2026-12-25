@@ -89,8 +89,9 @@ runs the NSIS installer):
 - Validate the whole file before publishing: Tauri validates every platform
   entry, so a malformed entry breaks updates for everyone.
 
-Users trigger the flow from **Settings → Check for updates**; there is no
-background auto-check yet.
+The app silently checks this feed once at startup and notifies when a new
+version is available; downloading/installing happens from
+**Settings → Check for updates**.
 
 ## 4. Windows Authenticode signing (code signing)
 

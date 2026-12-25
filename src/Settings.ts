@@ -6,6 +6,7 @@ export type Settings = {
   notify_five_minute_warning: boolean;
   notify_expiry: boolean;
   notify_blocked_apps: boolean;
+  notify_updates: boolean;
   extra_protected_apps: string[];
   onboarding_completed: boolean;
 };
@@ -18,6 +19,7 @@ export const DEFAULT_SETTINGS: Settings = {
   notify_five_minute_warning: true,
   notify_expiry: true,
   notify_blocked_apps: true,
+  notify_updates: true,
   extra_protected_apps: [],
   onboarding_completed: false,
 };

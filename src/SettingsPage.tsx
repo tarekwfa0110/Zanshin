@@ -264,6 +264,14 @@ export default function SettingsPage({ onOpenOnboarding }: SettingsPageProps) {
             onChange={(event) => update("notify_blocked_apps", event.target.checked)}
           />
         </label>
+        <label className="field-row">
+          <span>Notify when an update is available</span>
+          <input
+            type="checkbox"
+            checked={settings.notify_updates}
+            onChange={(event) => update("notify_updates", event.target.checked)}
+          />
+        </label>
       </section>
 
       <section className="panel settings-panel" aria-label="Application updates">

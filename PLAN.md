@@ -13,19 +13,21 @@ Ordered by user impact; each phase is shippable on its own.
   logic and session re-validation in Rust; there is no PowerShell, base64
   transport, or script-size limit. Browser trust is checked with Authenticode
   (`WinVerifyTrust` + signer CN).
-- Recommendations are a simple score in `src/App.tsx` (`scoreActivity`):
-  proximity to `typical_time` plus a short-duration bonus; top 3 shown.
-- Allowed apps/websites are free-text comma inputs (`src/FormModal.tsx`).
+- Recommendations use the weighted scorer in `src/recommender.ts`
+  (time fit, now-fit, history, variety) fed by persisted session history
+  (`src-tauri/src/history.rs`); top 3 shown with a reason chip.
+- Allowed apps/websites use candidate picker comboboxes with free-text
+  fallback (`src/CandidatePicker.tsx`, `src-tauri/src/discovery.rs`).
 - Chrome/Edge are exempt from app closing while an activity has allowed
   websites (Phase 0.1); the exemption depends only on that nonempty list,
   not on Focus Guard being connected, so an unprotected browser profile
   can stay open without destination restrictions.
 - Apps closed by enforcement are recorded and offered for reopening
   (Reopen/Dismiss) after the session ends (Phase 0.2).
-- Website blocking is Chrome/Edge only (MV3 service worker +
-  `declarativeNetRequest`); Firefox and Chromium forks are unsupported.
-- No tray icon, notifications, autostart, pause/extend, session history,
-  settings page, or onboarding. CSP is `null`.
+- Website blocking covers Chrome, Edge, Brave, Opera, Arc, and Firefox
+  >=113 (committed `extension-firefox/` event-page variant).
+- Tray icon, notifications, autostart, pause/break/extend, settings page,
+  onboarding, updater, and a real CSP are all implemented (Phases 4-5).
 
 ---
 
@@ -232,9 +234,10 @@ covered by `npm run test:recommender` (Node test runner).
 
 ### 5.2 Shipping (already tracked in `todo.md`) — wired up, keys/certs pending
 - `tauri-plugin-updater` is integrated: Rust + JS deps, `updater:default`
-  capability, `plugins.updater.pubkey`/`endpoints` in `tauri.conf.json`, and
-  a Settings → **Check for updates** flow (check → download/install; no
-  background auto-check). Updater artifacts are produced only by the
+  capability, `plugins.updater.pubkey`/`endpoints` in `tauri.conf.json`, a
+  silent update check at startup that notifies when a new version exists,
+  and a Settings → **Check for updates** flow (check → download/install).
+  Updater artifacts are produced only by the
   release-only `src-tauri/tauri.updater.conf.json`
   (`npm run tauri:build:release`, requires `TAURI_SIGNING_PRIVATE_KEY*`) so
   local/CI builds without keys keep working.
