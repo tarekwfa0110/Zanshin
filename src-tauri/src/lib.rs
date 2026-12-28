@@ -117,18 +117,29 @@ fn settings_file(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(app_data_dir(app)?.join("settings.json"))
 }
 
-fn load_settings_locked(app: &AppHandle) -> settings::Settings {
+/// Load settings for enforcement paths.
+///
+/// A transient read failure must never silently drop `extra_protected_apps`:
+/// enforcing with defaults (empty protected list) could close an app the
+/// user explicitly protected. Callers pass a previously loaded buffer; on
+/// failure it is returned unchanged so enforcement keeps the last known-good
+/// settings until the file reads again. Only a first-ever read failure (no
+/// buffer yet) falls back to defaults — there is nothing to protect then.
+fn load_settings_with_fallback(
+    app: &AppHandle,
+    fallback: Option<settings::Settings>,
+) -> settings::Settings {
     match settings_file(app).and_then(|path| settings::load_from_path(&path)) {
         Ok(settings) => settings,
         Err(error) => {
-            eprintln!("Could not read settings.json, using defaults: {error}");
-            settings::Settings::default()
+            eprintln!("Could not read settings.json, keeping previous settings: {error}");
+            fallback.unwrap_or_default()
         }
     }
 }
 
 fn notify_expiry_if_enabled(app: &AppHandle, _activity_name: &str) {
-    let settings = load_settings_locked(app);
+    let settings = load_settings_with_fallback(app, None);
     if settings.notify_expiry {
         notify::notify(
             app,
@@ -1621,7 +1632,7 @@ fn auto_reopen_closed_apps(app: &AppHandle) {
             .lock()
             .map_err(|_| "Session state is unavailable.".to_string())?;
         let _store_lock = acquire_store_lock(app)?;
-        let settings = load_settings_locked(app);
+        let settings = load_settings_with_fallback(app, None);
         if !settings.auto_reopen_closed_apps {
             return Ok(());
         }
@@ -1669,6 +1680,9 @@ fn start_session_monitor(app: AppHandle) {
         let mut last_backlog_retry: Option<Instant> = None;
         let mut last_session_id: Option<String> = None;
         let mut notified_five_minute_session: Option<String> = None;
+        // Last successfully loaded settings; a transient read failure keeps
+        // enforcing with these instead of dropping protected apps.
+        let mut last_settings: Option<settings::Settings> = None;
         loop {
             std::thread::sleep(Duration::from_secs(2));
 
@@ -1737,7 +1751,8 @@ fn start_session_monitor(app: AppHandle) {
                     }
                 };
                 flush_retained_violations_locked(&app);
-                let settings = load_settings_locked(&app);
+                let settings = load_settings_with_fallback(&app, last_settings.clone());
+                last_settings = Some(settings.clone());
                 let path = match active_session_file(&app) {
                     Ok(path) => path,
                     Err(error) => {
@@ -2060,6 +2075,9 @@ fn start_session_monitor(app: AppHandle) {
             if publish_result.is_ok() {
                 closed_this_session.clear();
             }
+            // Republish the warnings every pass so a long grace countdown
+            // keeps ticking in the UI even when nothing else changed.
+            publish_pending_closures(&app, &pending_processes);
             let session_id = active.session_id;
             let outcome_completed = matches!(outcome, Ok(EnforcementOutcome::Completed));
             let outcome_inactive = matches!(outcome, Ok(EnforcementOutcome::SessionInactive));

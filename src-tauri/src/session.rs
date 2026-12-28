@@ -450,7 +450,7 @@ fn filter_enforceable_processes(
     let extra_protected: HashSet<String> = extra_protected
         .iter()
         .map(|name| {
-            let lower = name.trim().to_ascii_lowercase();
+            let lower = name.trim().to_lowercase();
             if lower.ends_with(".exe") {
                 lower
             } else {
@@ -509,7 +509,35 @@ pub fn enforce_allowed_apps(
         .copied()
         .collect();
     match confirm_pending_exits(pending, &stale, runner) {
-        Ok(confirmed) if confirmed.is_empty() => {}
+        Ok(confirmed) if confirmed.is_empty() => {
+            // Hidden but alive pending processes are still subject to the
+            // grace-period kill; check them here because the visible scan
+            // below never revisits them.
+            let mut hidden_due: Vec<(u32, i64)> = stale
+                .iter()
+                .copied()
+                .filter(|identity| {
+                    pending.get(identity).is_some_and(|close| {
+                        !close.kill_sent && close.requested_at.elapsed() >= close.grace
+                    })
+                })
+                .collect();
+            hidden_due.sort_unstable();
+            for identity in hidden_due {
+                match runner.terminate(identity.0, identity.1) {
+                    Ok(true) => {
+                        if let Some(close) = pending.get_mut(&identity) {
+                            close.kill_sent = true;
+                        }
+                    }
+                    Ok(false) => {}
+                    Err(RunnerError::SessionInactive) => {
+                        return Ok(EnforcementOutcome::SessionInactive);
+                    }
+                    Err(RunnerError::Failed(message)) => return Err(message),
+                }
+            }
+        }
         Ok(confirmed) => {
             for app in &confirmed {
                 record_closed_app(closed_apps, app.clone());

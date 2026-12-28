@@ -33,19 +33,24 @@ export function useZoom() {
     zoomRef.current = clamped;
     setZoomLevel(clamped);
     localStorage.setItem(STORAGE_KEY, String(clamped));
-    void getCurrentWebview()
-      .setZoom(clamped)
-      .catch(() => {
-        // Running in a plain browser (vite preview): no webview to zoom.
-      });
+    try {
+      const webview = getCurrentWebview();
+      void webview.setZoom(clamped).catch(() => {});
+    } catch {
+      // Running in a plain browser (vite preview): no webview to zoom.
+    }
   }, []);
 
   useEffect(() => {
     zoomRef.current = zoomLevel;
     if (zoomLevel !== 1) {
-      void getCurrentWebview()
-        .setZoom(zoomLevel)
-        .catch(() => {});
+      try {
+        void getCurrentWebview()
+          .setZoom(zoomLevel)
+          .catch(() => {});
+      } catch {
+        // Plain browser preview: nothing to zoom.
+      }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);

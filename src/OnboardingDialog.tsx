@@ -24,6 +24,7 @@ async function copyToClipboard(text: string): Promise<boolean> {
 export default function OnboardingDialog({ onClose, returnFocusRef }: OnboardingDialogProps) {
   const [status, setStatus] = useState<IntegrationStatus | null>(null);
   const [extensionId, setExtensionId] = useState("");
+  const [chromiumId, setChromiumId] = useState("");
   const [showIdInput, setShowIdInput] = useState(false);
   const [copied, setCopied] = useState<string | null>(null);
   const [isRegistering, setIsRegistering] = useState(false);
@@ -95,19 +96,38 @@ export default function OnboardingDialog({ onClose, returnFocusRef }: Onboarding
   };
 
   const connected = Boolean(status?.last_connection_at);
-  const alreadyRegistered =
-    (status?.browsers.some((browser) => browser.registered && browser.manifest_valid) ?? false) ||
-    connected;
+  const chromiumRegistered =
+    status?.browsers.some(
+      (browser) =>
+        browser.browser !== "Firefox" && browser.registered && browser.manifest_valid,
+    ) ?? false;
+  const firefoxRegistered =
+    status?.browsers.some(
+      (browser) => browser.browser === "Firefox" && browser.registered && browser.manifest_valid,
+    ) ?? false;
+  const alreadyRegistered = chromiumRegistered && firefoxRegistered;
 
-  /** One primary action: register whichever browser family is not yet set up. */
+  /** One primary action: register Firefox now, and Chromium as soon as its
+   * ID is pasted below (Chromium extensions only connect once registered). */
   const primaryAction = async () => {
     setBusyAction("primary");
     setError(null);
     setMessage(null);
     try {
-      const updated = await invoke<IntegrationStatus>("register_firefox_host");
-      setStatus(updated);
-      setMessage("Browser guard registered — restart your browser, then open its extensions page.");
+      const firefoxUpdated = await invoke<IntegrationStatus>("register_firefox_host");
+      setStatus(firefoxUpdated);
+      const trimmed = chromiumId.trim().toLowerCase();
+      if (CHROMIUM_EXTENSION_ID.test(trimmed)) {
+        const updated = await invoke<IntegrationStatus>("register_native_host", {
+          extensionId: trimmed,
+        });
+        setStatus(updated);
+        setMessage("Browser guard registered — restart your browser.");
+      } else {
+        setMessage(
+          "Firefox registered. Paste your Chromium extension ID below to finish Chrome/Edge/Brave/Opera/Arc.",
+        );
+      }
     } catch (primaryError) {
       setError(String(primaryError));
     } finally {
@@ -137,7 +157,7 @@ export default function OnboardingDialog({ onClose, returnFocusRef }: Onboarding
         </p>
       ) : alreadyRegistered ? (
         <p className="onboarding-done" role="status">
-          ✓ Registered. Open your browser's extensions page to finish loading the extension.
+          ✓ Registered for Chrome, Edge, Brave, Opera, Arc, and Firefox. Restart your browser.
         </p>
       ) : (
         <div className="onboarding-one">
@@ -150,9 +170,19 @@ export default function OnboardingDialog({ onClose, returnFocusRef }: Onboarding
             {busyAction === "primary" ? "Connecting…" : "Connect my browser"}
           </button>
           <p className="field-note">
-            Registers Zanshin for Chrome, Edge, Brave, Opera, Arc, and Firefox at once. Then load
-            the extension in your browser (button below).
+            Registers Firefox instantly. For Chrome/Edge/Brave/Opera/Arc, load the extension
+            (below), paste its ID here, then press Connect again:
           </p>
+          <div className="onboarding-register">
+            <input
+              type="text"
+              value={chromiumId}
+              spellCheck={false}
+              placeholder="Chromium extension ID (32 letters a–p)"
+              aria-label="Chromium extension ID"
+              onChange={(event) => setChromiumId(event.target.value)}
+            />
+          </div>
         </div>
       )}
 

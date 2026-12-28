@@ -404,7 +404,7 @@ pub(crate) fn list_windowed_processes(exempt_browsers: bool) -> Result<Vec<Scann
 
 fn describe_process(
     pid: u32,
-    entry: &PROCESSENTRY32W,
+    _entry: &PROCESSENTRY32W,
     hwnd: HWND,
     exempt_browsers: bool,
 ) -> Option<ScannedApp> {
@@ -413,13 +413,16 @@ fn describe_process(
         OwnedHandle(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?);
     let created_at = process_creation_time(handle.0)?;
     let path = process_image_path(handle.0);
-    let mut name = wide_to_string(&entry.szExeFile).to_lowercase();
+    // Derive the name from the opened handle's image path, never from the
+    // snapshot entry: a PID reused between snapshot and OpenProcess would
+    // otherwise pair one process's name with another's identity.
+    let mut name = path
+        .as_deref()
+        .and_then(|value| Path::new(value).file_name())
+        .map(|value| value.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
     if name.is_empty() {
-        name = path
-            .as_deref()
-            .and_then(|value| Path::new(value).file_name())
-            .map(|value| value.to_string_lossy().to_lowercase())
-            .unwrap_or_default();
+        name = wide_to_string(&_entry.szExeFile).to_lowercase();
     }
     if name.is_empty() {
         return None;

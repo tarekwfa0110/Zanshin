@@ -15,7 +15,7 @@ export default function PendingClosureWarnings({
             Math.ceil(close.expires_at - Math.floor(Date.now() / 1000)),
           ),
         }))
-        .filter((close) => close.secondsLeft <= 5)
+        .filter((close) => close.secondsLeft <= 15)
         .map((close) => (
           <p
             key={`${close.name}:${close.expires_at}`}

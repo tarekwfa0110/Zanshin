@@ -61,7 +61,7 @@ impl Settings {
         self.grace_period_secs = self.grace_period_secs.min(MAX_GRACE_PERIOD_SECS);
         let mut protected = Vec::new();
         for entry in self.extra_protected_apps {
-            let trimmed = entry.trim().to_ascii_lowercase();
+            let trimmed = entry.trim().to_lowercase();
             if trimmed.is_empty()
                 || trimmed.contains(['\\', '/', ':', '*', '?', '"', '<', '>', '|'])
                 || trimmed.chars().any(char::is_whitespace)

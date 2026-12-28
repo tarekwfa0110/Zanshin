@@ -126,7 +126,12 @@ export default function SessionControls({
             )}
           </>
         )}
-        <button type="button" onClick={onConfirmEnd} className="textlink danger">
+        <button
+          type="button"
+          onClick={onConfirmEnd}
+          disabled={isBusy}
+          className="textlink danger"
+        >
           Emergency exit
         </button>
       </div>
