@@ -2,6 +2,7 @@ import { createSessionRules } from "./rules.js";
 import {
   MAX_TAB_ICON_LENGTH,
   selectOpenTabs,
+  tabReportUrl,
   trimReportedTabs,
 } from "./tabs.js";
 
@@ -31,6 +32,8 @@ let tabReportDebounce = null;
 let isConnecting = false;
 let lastAppliedSession = null;
 let lastTabReportJson = "";
+let tabReportForce = false;
+let tabReportSequence = 0;
 let operationQueue = Promise.resolve();
 const tabIconCache = new Map();
 
@@ -299,9 +302,10 @@ async function resolveTabIcon(tab) {
   return validIconValue(tab.favIconUrl);
 }
 
-async function reportTabs() {
+async function reportTabs(force = false) {
   const port = nativePort;
   if (!port) return;
+  const sequence = ++tabReportSequence;
   let focusedWindowId = null;
   try {
     const focused = await ext.windows.getLastFocused();
@@ -315,23 +319,25 @@ async function reportTabs() {
   } catch {
     return;
   }
-  if (nativePort !== port) return;
+  if (nativePort !== port || sequence !== tabReportSequence) return;
   const selected = selectOpenTabs(tabs, focusedWindowId);
   const reportedTabs = await Promise.all(
     selected.map(async (tab) => {
       const icon = await resolveTabIcon(tab).catch(() => null);
+      const url = tabReportUrl(tab.url);
       return {
-        url: tab.url,
+        url,
         title: tab.title,
         active: tab.active,
         ...(icon ? { icon } : {}),
       };
     }),
   );
+  if (nativePort !== port || sequence !== tabReportSequence) return;
   const trimmed = trimReportedTabs(reportedTabs);
   const reportJson = JSON.stringify(trimmed);
-  if (reportJson === lastTabReportJson) return;
-  if (nativePort !== port) return;
+  if (!force && reportJson === lastTabReportJson) return;
+  if (nativePort !== port || sequence !== tabReportSequence) return;
   try {
     port.postMessage({ type: "report_tabs", tabs: trimmed });
     lastTabReportJson = reportJson;
@@ -340,11 +346,14 @@ async function reportTabs() {
   }
 }
 
-function scheduleTabReport(delay = TAB_REPORT_DEBOUNCE_MS) {
+function scheduleTabReport(delay = TAB_REPORT_DEBOUNCE_MS, force = false) {
+  tabReportForce = tabReportForce || force;
   if (tabReportDebounce) clearTimeout(tabReportDebounce);
   tabReportDebounce = setTimeout(() => {
     tabReportDebounce = null;
-    void reportTabs().catch(() => {});
+    const shouldForce = tabReportForce;
+    tabReportForce = false;
+    void reportTabs(shouldForce).catch(() => {});
   }, delay);
 }
 
@@ -381,6 +390,7 @@ function connect() {
       tabReportInterval = null;
       if (tabReportDebounce) clearTimeout(tabReportDebounce);
       tabReportDebounce = null;
+      tabReportForce = false;
       void publishStatus({ connected: false, healthy: false, active: false, error });
       if (reconnectTimer) clearTimeout(reconnectTimer);
       reconnectTimer = setTimeout(connect, 5000);
@@ -389,7 +399,12 @@ function connect() {
     requestState();
     pollTimer = setInterval(requestState, POLL_INTERVAL_MS);
     scheduleTabReport(0);
-    tabReportInterval = setInterval(() => scheduleTabReport(0), TAB_REPORT_INTERVAL_MS);
+    // Refresh the report heartbeat even when no tab changed so the desktop
+    // app keeps treating the open-tab list as fresh.
+    tabReportInterval = setInterval(
+      () => scheduleTabReport(0, true),
+      TAB_REPORT_INTERVAL_MS,
+    );
   } catch (error) {
     nativePort = null;
     isConnecting = false;
@@ -437,12 +452,21 @@ ext.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 for (const event of [
   ext.tabs?.onCreated,
   ext.tabs?.onRemoved,
-  ext.tabs?.onUpdated,
   ext.tabs?.onActivated,
   ext.tabs?.onReplaced,
   ext.windows?.onFocusChanged,
 ]) {
   event?.addListener(() => scheduleTabReport());
 }
+
+ext.tabs?.onUpdated?.addListener((_tabId, changeInfo, tab) => {
+  // Refetch a tab's icon once its favicon or load state changes so a
+  // placeholder shown during loading is not cached indefinitely.
+  if (changeInfo?.favIconUrl !== undefined || changeInfo?.status === "complete") {
+    const url = tab?.url || changeInfo?.url;
+    if (url) tabIconCache.delete(`chromium:${url}`);
+  }
+  scheduleTabReport();
+});
 
 connectWhenReady();

@@ -13,6 +13,12 @@ export function isReportableUrl(value) {
   }
 }
 
+/** Only the origin is reported; tab paths and query strings stay in the browser. */
+export function tabReportUrl(value) {
+  if (!isReportableUrl(value)) return null;
+  return new URL(value).origin;
+}
+
 /**
  * Picks open http(s) tabs to report to the desktop app. Incognito tabs are
  * never included, and the focused window's active tab sorts first.
@@ -43,10 +49,11 @@ export function selectOpenTabs(tabs, focusedWindowId, maxTabs = MAX_REPORTED_TAB
   return ranked.slice(0, maxTabs).map(({ tab }) => tab);
 }
 
-/** Drops icons (then trailing tabs) until the serialized report fits maxBytes. */
+/** Drops icons (then trailing tabs) until the UTF-8 report fits maxBytes. */
 export function trimReportedTabs(tabs, maxBytes = MAX_REPORTED_TAB_BYTES) {
+  const encoder = new TextEncoder();
   const result = tabs.map((tab) => ({ ...tab }));
-  const fits = () => JSON.stringify(result).length <= maxBytes;
+  const fits = () => encoder.encode(JSON.stringify(result)).byteLength <= maxBytes;
   for (let index = result.length - 1; index >= 0 && !fits(); index -= 1) {
     if (result[index].icon) delete result[index].icon;
   }

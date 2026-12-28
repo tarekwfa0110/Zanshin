@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import {
   MAX_REPORTED_TABS,
   selectOpenTabs,
+  tabReportUrl,
   trimReportedTabs,
 } from "../tabs.js";
 
@@ -37,6 +38,14 @@ test("selects only open http(s) non-incognito tabs with the focused active tab f
   );
 });
 
+test("reports only the origin of http(s) URLs", () => {
+  assert.equal(tabReportUrl("https://example.com/private/path?token=secret#part"), "https://example.com");
+  assert.equal(tabReportUrl("http://localhost:3000/page"), "http://localhost:3000");
+  assert.equal(tabReportUrl("file:///secret.txt"), null);
+  assert.equal(tabReportUrl("chrome://settings"), null);
+  assert.equal(tabReportUrl(undefined), null);
+});
+
 test("caps the number of reported tabs", () => {
   const tabs = Array.from({ length: MAX_REPORTED_TABS + 5 }, (_, index) => ({
     url: `https://site${index}.example/`,
@@ -63,6 +72,19 @@ test("trims oversized tab reports by dropping icons before tabs", () => {
     active: true,
     icon: "x".repeat(100),
   });
+});
+
+test("measures tab report size in UTF-8 bytes", () => {
+  const title = "你".repeat(60);
+  const tabs = [
+    { url: "https://a.example/", title, active: true, icon: "x".repeat(40) },
+  ];
+  const withoutIcon = [{ url: tabs[0].url, title, active: true }];
+  const withoutIconBytes = new TextEncoder().encode(JSON.stringify(withoutIcon)).byteLength;
+  assert.ok(JSON.stringify(tabs).length < withoutIconBytes);
+  const trimmed = trimReportedTabs(tabs, withoutIconBytes);
+  assert.equal(trimmed.length, 1);
+  assert.equal(trimmed[0].icon, undefined);
 });
 
 test("manifests request tabs and the Chromium favicon API, but not favicon in Firefox", () => {

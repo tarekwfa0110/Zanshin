@@ -249,7 +249,7 @@ function FormModal({
           placeholder="Search open tabs or type a domain, e.g. github.com"
           freeTextLabel="Add site"
           iconKind="website"
-          emptyNote="Open tabs from your configured browser will appear here once the browser guard is connected. You can still type a domain above."
+          emptyNote="Open tabs from your connected browser will appear here once the browser guard is connected. You can still type a domain above."
           disabled={isSubmitting}
           footer={
             <>

@@ -142,9 +142,10 @@ if needed.
 ### Websites (`get_website_candidates`)
 1. Currently open tabs reported by the connected browser extension through the
    native host (active tab of the focused window first, incognito skipped).
-   The extension sends bounded local reports (`report_tabs`) with URL, title,
-   and icon; the native host writes them atomically per extension/process and
-   the app accepts only fresh reports (2 minutes).
+   The extension sends bounded local reports (`report_tabs`) with the URL
+   origin (no path/query), title, and icon; the native host writes them
+   atomically per extension/process and the app accepts only fresh reports
+   (2 minutes).
 2. Domains already used in other activities (canonicalized).
 3. Browser bookmarks, read-only and opt-in: Chrome/Edge `Bookmarks` JSON
    under the user-data dir; Firefox `places.sqlite` (copy-then-read,

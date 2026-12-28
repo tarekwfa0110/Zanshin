@@ -560,41 +560,46 @@ fn sanitize_tab_icon(icon: Option<String>) -> Option<String> {
     }
 }
 
-fn parse_stored_open_tabs(contents: &str, now: u64) -> Vec<OpenTab> {
-    let Ok(stored) = serde_json::from_str::<StoredOpenTabsFile>(contents) else {
-        return Vec::new();
-    };
+fn parse_stored_open_tabs_checked(contents: &str, now: u64) -> Option<Vec<OpenTab>> {
+    let stored = serde_json::from_str::<StoredOpenTabsFile>(contents).ok()?;
     if stored.reported_at == 0 || now.saturating_sub(stored.reported_at) > OPEN_TABS_MAX_AGE_SECS {
-        return Vec::new();
+        return None;
     }
-    stored
-        .tabs
-        .into_iter()
-        .filter_map(|tab| {
-            let url = tab.url.trim();
-            if url.is_empty()
-                || url.len() > MAX_TAB_URL_BYTES
-                || !(url.starts_with("https://") || url.starts_with("http://"))
-                || url.chars().any(|character| character.is_control())
-            {
-                return None;
-            }
-            let title: String = tab
-                .title
-                .unwrap_or_default()
-                .trim()
-                .chars()
-                .filter(|character| !character.is_control())
-                .take(MAX_TAB_TITLE_CHARS)
-                .collect();
-            Some(OpenTab {
-                url: url.to_string(),
-                title: (!title.is_empty()).then_some(title),
-                icon: sanitize_tab_icon(tab.icon),
-                active: tab.active,
+    Some(
+        stored
+            .tabs
+            .into_iter()
+            .filter_map(|tab| {
+                let url = tab.url.trim();
+                if url.is_empty()
+                    || url.len() > MAX_TAB_URL_BYTES
+                    || !(url.starts_with("https://") || url.starts_with("http://"))
+                    || url.chars().any(|character| character.is_control())
+                {
+                    return None;
+                }
+                let title: String = tab
+                    .title
+                    .unwrap_or_default()
+                    .trim()
+                    .chars()
+                    .filter(|character| !character.is_control())
+                    .take(MAX_TAB_TITLE_CHARS)
+                    .collect();
+                Some(OpenTab {
+                    url: url.to_string(),
+                    title: (!title.is_empty()).then_some(title),
+                    icon: sanitize_tab_icon(tab.icon),
+                    active: tab.active,
+                })
             })
-        })
-        .collect()
+            .collect(),
+    )
+}
+
+#[cfg(test)]
+fn parse_stored_open_tabs(contents: &str, now: u64) -> Vec<OpenTab> {
+    parse_stored_open_tabs_checked(contents, now).unwrap_or_default()
 }
 
 fn collect_open_tabs() -> Vec<OpenTab> {
@@ -604,26 +609,40 @@ fn collect_open_tabs() -> Vec<OpenTab> {
     let Ok(entries) = fs::read_dir(&dir) else {
         return Vec::new();
     };
+    let mut reports: Vec<(SystemTime, PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            if path.extension().and_then(|value| value.to_str()) != Some("json") {
+                return None;
+            }
+            let metadata = entry.metadata().ok()?;
+            if !metadata.is_file() || metadata.len() > OPEN_TABS_MAX_FILE_BYTES {
+                return None;
+            }
+            Some((metadata.modified().unwrap_or(UNIX_EPOCH), path))
+        })
+        .collect();
+    // Newest reports first so stale files left by crashed hosts cannot crowd
+    // out current reports.
+    reports.sort_by_key(|report| std::cmp::Reverse(report.0));
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
     let mut tabs = Vec::new();
-    for entry in entries.flatten().take(64) {
-        let path = entry.path();
-        if path.extension().and_then(|value| value.to_str()) != Some("json") {
-            continue;
-        }
-        let Ok(metadata) = fs::metadata(&path) else {
-            continue;
-        };
-        if !metadata.is_file() || metadata.len() > OPEN_TABS_MAX_FILE_BYTES {
-            continue;
+    let mut fresh_reports = 0;
+    for (_, path) in reports.into_iter().take(512) {
+        if fresh_reports >= 64 {
+            break;
         }
         let Ok(contents) = fs::read_to_string(&path) else {
             continue;
         };
-        tabs.extend(parse_stored_open_tabs(&contents, now));
+        if let Some(report_tabs) = parse_stored_open_tabs_checked(&contents, now) {
+            fresh_reports += 1;
+            tabs.extend(report_tabs);
+        }
     }
     tabs
 }
@@ -718,7 +737,7 @@ mod platform {
     use windows::Win32::Foundation::{ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
     use windows::Win32::Graphics::Gdi::{
         DeleteObject, GetDC, GetDIBits, GetObjectW, ReleaseDC, BITMAP, BITMAPINFO,
-        BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HGDIOBJ,
+        BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HGDIOBJ,
     };
     use windows::Win32::Storage::FileSystem::{FILE_FLAGS_AND_ATTRIBUTES, WIN32_FIND_DATAW};
     use windows::Win32::System::Com::{
@@ -1238,10 +1257,21 @@ mod platform {
             if lines == 0 {
                 return None;
             }
-            // Some older icons carry no alpha channel in the colour bitmap.
+            bgra_to_rgba(&mut pixels);
+            // Some older icons carry no alpha channel in the colour bitmap;
+            // derive transparency from the AND mask instead.
             if pixels.as_chunks::<4>().0.iter().all(|pixel| pixel[3] == 0) {
-                for pixel in pixels.as_chunks_mut::<4>().0 {
-                    pixel[3] = 255;
+                match read_icon_mask_alpha(mask, width, height) {
+                    Some(alphas) => {
+                        for (pixel, alpha) in pixels.as_chunks_mut::<4>().0.iter_mut().zip(alphas) {
+                            pixel[3] = alpha;
+                        }
+                    }
+                    None => {
+                        for pixel in pixels.as_chunks_mut::<4>().0 {
+                            pixel[3] = 255;
+                        }
+                    }
                 }
             }
             let mut png_bytes = Vec::new();
@@ -1266,6 +1296,59 @@ mod platform {
             }
         }
         result
+    }
+
+    fn read_icon_mask_alpha(mask: HBITMAP, width: i32, height: i32) -> Option<Vec<u8>> {
+        if mask.is_invalid() || width <= 0 || height <= 0 {
+            return None;
+        }
+        let stride = ((width + 31) / 32) * 4;
+        let mut bmi = BITMAPINFO::default();
+        bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+        bmi.bmiHeader.biWidth = width;
+        bmi.bmiHeader.biHeight = -height;
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 1;
+        bmi.bmiHeader.biCompression = BI_RGB.0;
+        let mut bits = vec![0u8; stride as usize * height as usize];
+        // SAFETY: a screen DC is valid for GetDIBits and released below.
+        let hdc = unsafe { GetDC(None) };
+        if hdc.is_invalid() {
+            return None;
+        }
+        // SAFETY: bits is sized for the 1-bit stride and requested height.
+        let lines = unsafe {
+            GetDIBits(
+                hdc,
+                mask,
+                0,
+                height as u32,
+                Some(bits.as_mut_ptr() as *mut c_void),
+                &mut bmi,
+                DIB_RGB_COLORS,
+            )
+        };
+        // SAFETY: hdc came from GetDC(None).
+        unsafe { ReleaseDC(None, hdc) };
+        if lines == 0 {
+            return None;
+        }
+        let mut alphas = Vec::with_capacity((width * height) as usize);
+        for row in 0..height as usize {
+            for column in 0..width as usize {
+                let byte = bits[row * stride as usize + column / 8];
+                // AND-mask bits of 1 leave the background visible (transparent).
+                let transparent = byte & (0x80 >> (column % 8)) != 0;
+                alphas.push(if transparent { 0 } else { 255 });
+            }
+        }
+        Some(alphas)
+    }
+
+    pub(super) fn bgra_to_rgba(pixels: &mut [u8]) {
+        for pixel in pixels.as_chunks_mut::<4>().0 {
+            pixel.swap(0, 2);
+        }
     }
 
     pub fn app_candidates() -> Result<Vec<AppCandidate>, String> {
@@ -1506,6 +1589,14 @@ mod tests {
         let exe = std::env::current_exe().expect("test executable path");
         let icon = super::platform::icon_for_path(&exe.to_string_lossy()).expect("icon data URL");
         assert!(icon.starts_with("data:image/png;base64,"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn converts_bgra_pixels_to_rgba() {
+        let mut pixels = vec![10, 20, 30, 255, 1, 2, 3, 4];
+        super::platform::bgra_to_rgba(&mut pixels);
+        assert_eq!(pixels, vec![30, 20, 10, 255, 3, 2, 1, 4]);
     }
 
     #[cfg(windows)]

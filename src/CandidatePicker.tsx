@@ -275,6 +275,16 @@ export default function CandidatePicker({
       {!loading && !error && candidates.length === 0 && (
         <p className="picker-note">
           {emptyNote ?? "No suggestions found — type a value above."}
+          {onRetry && (
+            <button
+              type="button"
+              className="textlink picker-retry"
+              onClick={onRetry}
+              disabled={disabled}
+            >
+              Refresh
+            </button>
+          )}
         </p>
       )}
       {!loading && !error && candidates.length > 0 && (
