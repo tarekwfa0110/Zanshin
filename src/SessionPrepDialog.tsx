@@ -24,6 +24,7 @@ export default function SessionPrepDialog({
   returnFocusRef,
 }: SessionPrepDialogProps) {
   const category = categoryFor(activity.name);
+  const retry = Boolean(error);
 
   return (
     <Dialog
@@ -34,7 +35,7 @@ export default function SessionPrepDialog({
       returnFocusRef={returnFocusRef}
     >
       <div className="paneltop">
-        <span className="lbl">Focus session</span>
+        <span className="lbl">Couldn't start session</span>
         <button
           type="button"
           className="x"
@@ -49,8 +50,13 @@ export default function SessionPrepDialog({
         <i />
         {category}
       </span>
-      <h2>{activity.name}</h2>
-      <p>{describeActivity(activity)}</p>
+      <h2>{retry ? "Try again" : activity.name}</h2>
+      {retry && error ? (
+        <p>{error}</p>
+      ) : (
+        <p>{describeActivity(activity)}</p>
+      )}
+
       <div className="stats">
         <div>
           <small>Duration</small>
@@ -72,25 +78,10 @@ export default function SessionPrepDialog({
               </span>
             ))
           ) : (
-            <span className="chip">None</span>
+            <span className="chip">None — all others will close</span>
           )}
         </div>
-        <p className="note">
-          {enforcementSupported
-            ? activity.allowed_websites.length > 0
-              ? "Apps outside this list will be closed while the session runs and offered for reopening afterwards; validly signed Chrome and Edge stay open because this activity allows websites. Save your work before starting."
-              : "Apps outside this list will be closed while the session runs and offered for reopening afterwards. Save your work before starting."
-            : "This session will only run a timer; app blocking isn't available on this platform."}
-        </p>
       </div>
-
-      {activity.allowed_apps.length === 0 && enforcementSupported && (
-        <p className="callout warning panel-alert">
-          {activity.allowed_websites.length > 0
-            ? "No apps are allowed - every visible app except validly signed Google Chrome and Microsoft Edge will be closed when the session starts."
-            : "No apps are allowed - every visible app will be closed when the session starts."}
-        </p>
-      )}
 
       <div className="block">
         <small>Allowed websites</small>
@@ -110,37 +101,23 @@ export default function SessionPrepDialog({
               </button>
             ))
           ) : (
-            <span className="chip">None</span>
+            <span className="chip">None — all sites blocked</span>
           )}
         </div>
-        <p className="note">
-          Website blocking requires the Zanshin Focus Guard extension to be installed and connected
-          in Chrome or Edge. Allowed domains include their subdomains.
-          {activity.allowed_websites.length > 0 &&
-            enforcementSupported &&
-            " Official, validly signed Chrome and Edge stay open during the session because this activity allows websites; destinations are restricted only when Focus Guard is installed and connected in the profile you use."}
-        </p>
       </div>
 
-      {activity.allowed_websites.length === 0 && (
-        <p className="callout warning panel-alert">
-          No websites are allowed — all regular websites will be blocked when Focus Guard is
-          connected.
-        </p>
-      )}
-
-      {error && (
-        <p role="alert" className="callout alert panel-alert">
-          {error}
-        </p>
-      )}
+      <p className="note">
+        {enforcementSupported
+          ? "Other apps will close (and can be reopened after). Save your work first."
+          : "App blocking isn't available here — this runs as a timer only."}
+      </p>
 
       <div className="actions">
         <button type="button" className="textlink" disabled={isStarting} onClick={onClose}>
-          Choose another
+          Cancel
         </button>
         <button type="button" className="btn" disabled={isStarting} onClick={onStart}>
-          {isStarting ? "Starting..." : "Start focusing"}
+          {isStarting ? "Starting…" : "Start session"}
         </button>
       </div>
     </Dialog>

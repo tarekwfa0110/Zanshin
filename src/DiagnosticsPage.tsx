@@ -16,7 +16,7 @@ function formatTimestamp(unixSeconds: number) {
   return new Date(unixSeconds * 1000).toLocaleString();
 }
 
-export default function DiagnosticsPage() {
+export default function DiagnosticsSection() {
   const [health, setHealth] = useState<EnforcementHealth | null>(null);
   const [integration, setIntegration] = useState<IntegrationStatus | null>(null);
   const [history, setHistory] = useState<SessionHistoryEntry[]>([]);
@@ -63,110 +63,101 @@ export default function DiagnosticsPage() {
         });
       });
     }
-    return collected.sort((first, second) => second.closedAt - first.closedAt).slice(0, 20);
+    return collected.sort((first, second) => second.closedAt - first.closedAt).slice(0, 5);
   }, [history]);
-
-  if (isLoading) {
-    return (
-      <main className="library diagnostics-page">
-        <p className="loading">Checking system status...</p>
-      </main>
-    );
-  }
 
   const lastConnection = integration?.last_connection_at
     ? formatTimestamp(integration.last_connection_at)
     : "Never";
 
   return (
-    <main className="library diagnostics-page">
-      <div className="lib-head">
-        <h1>Diagnostics</h1>
-        <button type="button" className="btn" onClick={() => void load()}>
-          Refresh
+    <section className="panel settings-panel" aria-label="Diagnostics">
+      <div className="diag-head">
+        <h2>Diagnostics</h2>
+        <button type="button" className="btn btn-ghost" onClick={() => void load()} disabled={isLoading}>
+          {isLoading ? "Checking…" : "Refresh"}
         </button>
       </div>
-
-      {error && (
-        <p role="alert" className="callout alert">
-          {error}
+      {error && requestError(error)}
+      <p className="field-note">
+        {health?.healthy
+          ? "Enforcement is running."
+          : health?.session_id
+            ? "Enforcement isn't running."
+            : "No session is running right now."}{" "}
+        {health?.error ? `(${health.error})` : ""}
+      </p>
+      {pending.length > 0 && (
+        <p className="field-note diag-pending">
+          Closing soon: {pending.map((app) => app.name).join(", ")}
         </p>
       )}
-
-      <section className="panel settings-panel">
-        <h2>Enforcement</h2>
+      <div className="diag-grid">
+        <span>Extension connected</span>
+        <strong>{integration?.last_connection_extension_id ? `Yes — last seen ${lastConnection}` : "Not yet"}</strong>
+        <span>Browsers registered</span>
+        <strong>
+          {integration
+            ? integration.browsers
+                .filter((browser) => browser.registered && browser.manifest_valid)
+                .map((browser) => browser.browser)
+                .join(", ") || "None yet"
+            : "…"}
+        </strong>
+      </div>
+      <details className="onboarding-more">
+        <summary>Technical details</summary>
         <div className="diag-grid">
-          <span>Status</span>
-          <strong>{health?.healthy ? "Healthy" : health?.session_id ? "Not running" : "Idle"}</strong>
           <span>Session</span>
           <code>{health?.session_id ?? "None"}</code>
-          <span>Error</span>
-          <strong>{health?.error ?? "None"}</strong>
-          <span>Apps awaiting close</span>
-          <strong>{pending.length === 0 ? "None" : pending.map((app) => app.name).join(", ")}</strong>
+          <span>Native host</span>
+          <strong>
+            {integration?.host_executable_present
+              ? integration.host_executable_path ?? "Present"
+              : "Missing"}
+          </strong>
+          <span>Extension folders</span>
+          <strong>
+            Chromium: {integration?.extension_dir ?? "not found"}
+            <br />
+            Firefox: {integration?.firefox_extension_dir ?? "not found"}
+          </strong>
+          <span>Registered IDs</span>
+          <strong>
+            {integration && integration.registered_extension_ids.length > 0
+              ? integration.registered_extension_ids.join(", ")
+              : "None"}
+          </strong>
         </div>
-      </section>
-
-      <section className="panel settings-panel">
-        <h2>Browser guard</h2>
-        {!integration ? (
-          <p className="field-note">Integration status is unavailable.</p>
-        ) : (
-          <>
-            <div className="diag-grid">
-              <span>Native host</span>
-              <strong>
-                {integration.host_executable_present
-                  ? integration.host_executable_path ?? "Present"
-                  : "Missing"}
-              </strong>
-              <span>Chromium extension folder</span>
-              <strong>{integration.extension_dir ?? "Not found"}</strong>
-              <span>Firefox extension folder</span>
-              <strong>{integration.firefox_extension_dir ?? "Not found"}</strong>
-              <span>Registered extension IDs</span>
-              <strong>
-                {integration.registered_extension_ids.length > 0
-                  ? integration.registered_extension_ids.join(", ")
-                  : "None"}
-              </strong>
-              <span>Last extension connection</span>
-              <strong>{lastConnection}</strong>
-            </div>
-            <div className="stats-table-wrap">
-              <table className="stats-table">
-                <thead>
-                  <tr>
-                    <th>Browser</th>
-                    <th>Registration</th>
-                    <th>Manifest</th>
-                    <th>Host executable</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {integration.browsers.map((browser) => (
-                    <tr key={browser.browser}>
-                      <td>{browser.browser}</td>
-                      <td>
-                        <span className={browser.registered ? "badge ok" : "badge warn"}>
-                          {browser.registered ? "Registered" : "Not registered"}
-                        </span>
-                      </td>
-                      <td>{browser.manifest_valid ? "Valid" : "Missing or invalid"}</td>
-                      <td>{browser.host_executable ? "Present" : "Missing"}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </>
-        )}
-      </section>
-
-      <section className="panel settings-panel">
-        <h2>Recent enforcement actions</h2>
+        <div className="stats-table-wrap">
+          <table className="stats-table">
+            <thead>
+              <tr>
+                <th>Browser</th>
+                <th>Registered</th>
+                <th>Manifest valid</th>
+              </tr>
+            </thead>
+            <tbody>
+              {integration?.browsers.map((browser) => (
+                <tr key={browser.browser}>
+                  <td>{browser.browser}</td>
+                  <td>
+                    <span className={browser.registered ? "badge ok" : "badge warn"}>
+                      {browser.registered ? "Yes" : "No"}
+                    </span>
+                  </td>
+                  <td>{browser.manifest_valid ? "Yes" : "No"}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </details>
+      <details className="onboarding-more">
+        <summary>Recently closed apps{actions.length > 0 ? ` (${actions.length})` : ""}</summary>
         {actions.length === 0 ? (
-          <p className="field-note">No apps have been closed during a recorded session yet.</p>
+          <p className="field-note">Nothing yet.</p>
         ) : (
           <ul className="session-list">
             {actions.map((action) => (
@@ -175,7 +166,7 @@ export default function DiagnosticsPage() {
                   <b>{action.appName}</b>
                   <small>
                     {action.title ? `${action.title} · ` : ""}
-                    closed during {action.activityName}
+                    during {action.activityName}
                   </small>
                 </div>
                 <span className="session-meta">{formatTimestamp(action.closedAt)}</span>
@@ -183,7 +174,15 @@ export default function DiagnosticsPage() {
             ))}
           </ul>
         )}
-      </section>
-    </main>
+      </details>
+    </section>
+  );
+}
+
+function requestError(message: string) {
+  return (
+    <p role="alert" className="callout alert">
+      {message}
+    </p>
   );
 }

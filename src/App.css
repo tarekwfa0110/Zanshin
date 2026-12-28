@@ -18,9 +18,9 @@
 * { box-sizing: border-box; }
 html { -webkit-text-size-adjust: 100%; }
 body {
-  margin: 0; min-width: 640px;
+  margin: 0; min-width: 0;
   background: var(--paper); color: var(--ink);
-  font-family: var(--sans); font-size: 13px; line-height: 1.7;
+  font-family: var(--sans); font-size: 15px; line-height: 1.6;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
   text-rendering: optimizeLegibility;
@@ -108,23 +108,34 @@ main { animation: rise .6s var(--ease) both; }
   max-width: 1020px; margin: 18px auto 0; padding: 0 28px;
   display: flex; flex-direction: column; gap: 8px;
 }
-.reopen-banner { display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap; }
-.reopen-banner > div:first-child { min-width: 0; }
-.reopen-banner span { display: block; overflow-wrap: anywhere; }
-.reopen-actions { display: flex; align-items: center; gap: 12px; }
+.reopen-bar {
+  position: sticky; top: 0; z-index: 4;
+  display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap;
+  padding: 16px 5%;
+  border-bottom: 2px solid var(--vermilion);
+  background: var(--paper-hi);
+  box-shadow: 0 14px 30px -22px rgba(37, 34, 28, .45);
+}
+.reopen-bar .reopen-text { min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.reopen-bar .reopen-text b { font: 600 19px/1.3 var(--serif); color: var(--ink); }
+.reopen-bar .reopen-text span { font: 400 14px/1.6 var(--sans); color: var(--muted); overflow-wrap: anywhere; }
+.reopen-actions { display: flex; align-items: center; gap: 14px; }
+.btn-lg { padding: 15px 30px; font-size: 14px; }
+.btn-ghost { background: transparent; color: var(--ink); }
+.btn-ghost:hover { background: var(--vermilion); border-color: var(--vermilion); color: #f6f1e4; }
 .loading { margin: 8px 0; text-align: center; font: 400 15px/1.8 var(--serif); color: var(--muted); }
 
 /* ---------- Today ---------- */
-.home { max-width: 1120px; margin: 0 auto; padding: 54px 44px 70px; min-height: calc(100vh - 87px); display: flex; flex-direction: column; justify-content: center; }
-.intro { text-align: center; margin-bottom: 44px; animation: rise .7s var(--ease) both; }
+.home { max-width: 1400px; margin: 0 auto; padding: 64px 56px 84px; min-height: calc(100vh - 87px); display: flex; flex-direction: column; justify-content: center; }
+.intro { text-align: center; margin-bottom: 52px; animation: rise .7s var(--ease) both; }
 .intro i { display: block; width: 1px; height: 26px; margin: 0 auto 18px; background: var(--vermilion); }
 .intro p { margin: 0; font: 400 20px/1.4 var(--serif); letter-spacing: .01em; color: #6f6859; }
-.scrolls { display: grid; grid-template-columns: repeat(3, 1fr); gap: 18px; max-width: 980px; margin: 0 auto; width: 100%; }
+.scrolls { display: grid; grid-template-columns: repeat(auto-fit, minmax(290px, 1fr)); gap: 22px; max-width: 1280px; margin: 0 auto; width: 100%; }
 .scroll {
   position: relative; overflow: hidden; text-align: left;
-  display: flex; flex-direction: column; min-height: 326px;
-  padding: 26px 28px 24px; border: 0; border-top: 1px solid var(--line); border-radius: 0 0 3px 3px;
-  background: transparent; color: var(--ink);
+  display: flex; flex-direction: column; min-height: 240px;
+  padding: 28px 30px 24px; border: 1px solid var(--line-soft); border-top: 2px solid var(--line); border-radius: 3px;
+  background: var(--paper-hi); color: var(--ink);
   transition: background-color .5s var(--ease), box-shadow .5s var(--ease), transform .5s var(--ease), border-color .5s;
   animation: rise .7s var(--ease) both;
 }
@@ -217,7 +228,7 @@ main { animation: rise .6s var(--ease) both; }
 .addcard span { font: 400 22px/1 var(--serif); }
 .addcard strong { font: 500 11.5px var(--sans); letter-spacing: .1em; }
 .addcard:hover { border-color: var(--vermilion); color: var(--vermilion); background: rgba(250, 247, 238, .55); transform: translateY(-3px); }
-.scrolls .addcard { min-height: 326px; animation: rise .7s var(--ease) both; animation-delay: .18s; }
+.scrolls .addcard { min-height: 240px; animation: rise .7s var(--ease) both; animation-delay: .18s; }
 .empty { grid-column: 1 / -1; margin: 4px 0; font: 400 16px var(--serif); color: var(--muted); }
 
 .session-strip {

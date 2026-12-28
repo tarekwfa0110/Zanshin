@@ -5,7 +5,6 @@ import "./App.css";
 import "./Phase4.css";
 import type { Activity, SessionHistoryEntry } from "./Activity";
 import ActivityDetailDialog from "./ActivityDetailDialog";
-import DiagnosticsPage from "./DiagnosticsPage";
 import FormModal from "./FormModal";
 import OnboardingDialog from "./OnboardingDialog";
 import PendingClosureWarnings from "./PendingClosureWarnings";
@@ -25,12 +24,12 @@ import {
 } from "./tatami";
 import { recommendActivities } from "./recommender";
 import { useActiveSession } from "./useActiveSession";
+import { useZoom } from "./useZoom";
 
 function pageForPath(pathname: string): TopBarPage {
   if (pathname === "/all-activities") return "activities";
   if (pathname === "/stats") return "stats";
   if (pathname === "/settings") return "settings";
-  if (pathname === "/diagnostics") return "diagnostics";
   return "today";
 }
 
@@ -78,6 +77,7 @@ function App() {
     resumeSession,
     extendSession,
   } = useActiveSession();
+  const { zoomLevel, applyZoom } = useZoom();
 
   useEffect(() => {
     invoke<Activity[]>("get_activities")
@@ -115,7 +115,7 @@ function App() {
     }
   };
 
-  // Keyboard shortcuts: Alt+1..5 switch pages, Alt+P pauses/resumes a session.
+  // Keyboard shortcuts: Alt+1..4 switch pages, Alt+P pauses/resumes a session.
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (!event.altKey || event.ctrlKey || event.metaKey) return;
@@ -147,10 +147,6 @@ function App() {
         case "4":
           event.preventDefault();
           navigate("/settings");
-          break;
-        case "5":
-          event.preventDefault();
-          navigate("/diagnostics");
           break;
         default:
           if (event.key.toLowerCase() === "p" && activeSession) {
@@ -234,9 +230,11 @@ function App() {
   };
 
   const requestStart = (activity: Activity) => {
+    // One click from the detail dialog starts the session directly;
+    // SessionPrepDialog is only the retry surface after a failed start.
     setActionError(null);
     setChosenActivity(null);
-    setPrepActivity(activity);
+    void handleStartSession(activity);
   };
 
   const handleSaveActivity = async (data: Omit<Activity, "id">) => {
@@ -335,22 +333,20 @@ function App() {
       )}
 
       {!activeSession && closedApps.length > 0 && (
-        <div className="page-alerts">
-          <div className="callout reopen-banner" role="status">
-            <div>
-              <b>Zanshin closed {closedApps.length} {closedApps.length === 1 ? "app" : "apps"} during your session</b>
-              <span>
-                {closedApps.map((app) => app.title || app.name).join(", ")}
-              </span>
-            </div>
-            <div className="reopen-actions">
-              <button type="button" className="btn" onClick={() => void reopenClosedApps()}>
-                Reopen
-              </button>
-              <button type="button" className="textlink" onClick={() => void dismissClosedApps()}>
-                Dismiss
-              </button>
-            </div>
+        <div className="reopen-bar" role="status">
+          <div className="reopen-text">
+            <b>
+              {closedApps.length} {closedApps.length === 1 ? "app" : "apps"} closed — reopen them?
+            </b>
+            <span>{closedApps.map((app) => app.title || app.name).join(", ")}</span>
+          </div>
+          <div className="reopen-actions">
+            <button type="button" className="btn btn-lg" onClick={() => void reopenClosedApps()}>
+              Reopen apps
+            </button>
+            <button type="button" className="textlink" onClick={() => void dismissClosedApps()}>
+              Dismiss
+            </button>
           </div>
         </div>
       )}
@@ -362,11 +358,13 @@ function App() {
       )}
 
       {page === "settings" ? (
-        <SettingsPage onOpenOnboarding={() => setShowOnboarding(true)} />
+        <SettingsPage
+          onOpenOnboarding={() => setShowOnboarding(true)}
+          zoomLevel={zoomLevel}
+          onZoomChange={applyZoom}
+        />
       ) : page === "stats" ? (
         <StatsPage />
-      ) : page === "diagnostics" ? (
-        <DiagnosticsPage />
       ) : !isLibrary ? (
         activeSession ? (
           <SessionView
@@ -607,10 +605,6 @@ function App() {
       {showOnboarding && (
         <OnboardingDialog
           onClose={() => void finishOnboarding()}
-          onOpenDiagnostics={() => {
-            void finishOnboarding();
-            navigate("/diagnostics");
-          }}
           returnFocusRef={dialogReturnFocusRef}
         />
       )}

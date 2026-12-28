@@ -1,13 +1,21 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { check, type Update } from "@tauri-apps/plugin-updater";
+import DiagnosticsSection from "./DiagnosticsPage";
 import { DEFAULT_SETTINGS, type Settings } from "./Settings";
+import { ZOOM_MAX, ZOOM_MIN } from "./useZoom";
 
 type SettingsPageProps = {
   onOpenOnboarding: () => void;
+  zoomLevel: number;
+  onZoomChange: (next: number) => void;
 };
 
-export default function SettingsPage({ onOpenOnboarding }: SettingsPageProps) {
+export default function SettingsPage({
+  onOpenOnboarding,
+  zoomLevel,
+  onZoomChange,
+}: SettingsPageProps) {
   const [settings, setSettings] = useState<Settings>(DEFAULT_SETTINGS);
   const [isLoading, setIsLoading] = useState(true);
   const [isSaving, setIsSaving] = useState(false);
@@ -185,11 +193,8 @@ export default function SettingsPage({ onOpenOnboarding }: SettingsPageProps) {
         </label>
         <label className="field-row">
           <span>
-            <b>Browser carrier exemption</b>
-            <small>
-              Keep validly signed Chrome and Edge open when the activity allows websites so Focus
-              Guard can restrict destinations inside them.
-            </small>
+            <b>Keep Chrome/Edge open during sessions</b>
+            <small>When the activity allows websites, Focus Guard restricts sites inside them.</small>
           </span>
           <input
             type="checkbox"
@@ -199,11 +204,8 @@ export default function SettingsPage({ onOpenOnboarding }: SettingsPageProps) {
         </label>
         <label className="field-row">
           <span>
-            <b>Extra protected apps</b>
-            <small>
-              Comma-separated executable names that enforcement must never close (for example
-              obs64.exe).
-            </small>
+            <b>Never close these apps</b>
+            <small>Executable names, comma-separated (e.g. obs64.exe).</small>
           </span>
           <input
             type="text"
@@ -217,8 +219,8 @@ export default function SettingsPage({ onOpenOnboarding }: SettingsPageProps) {
         </label>
         <label className="field-row">
           <span>
-            <b>Auto-reopen closed apps</b>
-            <small>Automatically restore apps Zanshin closed as soon as the session ends.</small>
+            <b>Reopen closed apps automatically</b>
+            <small>Restore apps Zanshin closed as soon as the session ends.</small>
           </span>
           <input
             type="checkbox"
@@ -279,7 +281,7 @@ export default function SettingsPage({ onOpenOnboarding }: SettingsPageProps) {
         <div className="field-row">
           <span>
             <b>Check for updates</b>
-            <small>Downloads signed updates from the release feed configured for this build.</small>
+            <small>Signed updates from the release feed.</small>
           </span>
           <button
             type="button"
@@ -318,12 +320,53 @@ export default function SettingsPage({ onOpenOnboarding }: SettingsPageProps) {
         )}
       </section>
 
+      <section className="panel settings-panel" aria-label="Appearance settings">
+        <h2>Appearance</h2>
+        <div className="field-row">
+          <span>
+            <b>Zoom</b>
+            <small>Or hold Ctrl and scroll, Ctrl +/−, Ctrl+0 to reset.</small>
+          </span>
+          <span className="zoom-controls">
+            <button
+              type="button"
+              className="btn btn-ghost zoom-btn"
+              disabled={zoomLevel <= ZOOM_MIN}
+              onClick={() => onZoomChange(zoomLevel - 0.1)}
+              aria-label="Zoom out"
+            >
+              −
+            </button>
+            <span className="zoom-value">{Math.round(zoomLevel * 100)}%</span>
+            <button
+              type="button"
+              className="btn btn-ghost zoom-btn"
+              disabled={zoomLevel >= ZOOM_MAX}
+              onClick={() => onZoomChange(zoomLevel + 0.1)}
+              aria-label="Zoom in"
+            >
+              +
+            </button>
+            <button
+              type="button"
+              className="textlink"
+              disabled={zoomLevel === 1}
+              onClick={() => onZoomChange(1)}
+            >
+              Reset
+            </button>
+          </span>
+        </div>
+      </section>
+
+      <DiagnosticsSection />
+
       <section className="panel settings-panel" aria-label="Startup settings">
         <h2>Startup and browser guard</h2>
         <div className="field-row">
           <span>
             <b>Launch at sign-in</b>
-            <small>Start Zanshin minimized in the tray when you sign in to Windows.</small>
+            <small>Start minimized in the tray.</small>
           </span>
           <input
             type="checkbox"

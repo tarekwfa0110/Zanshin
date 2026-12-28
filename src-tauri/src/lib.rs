@@ -127,13 +127,13 @@ fn load_settings_locked(app: &AppHandle) -> settings::Settings {
     }
 }
 
-fn notify_expiry_if_enabled(app: &AppHandle, activity_name: &str) {
+fn notify_expiry_if_enabled(app: &AppHandle, _activity_name: &str) {
     let settings = load_settings_locked(app);
     if settings.notify_expiry {
         notify::notify(
             app,
             "Focus session complete",
-            &format!("{activity_name} has ended. Apps Zanshin closed are ready to reopen."),
+            "All blocklisted apps are closed. You can reopen them now.",
         );
     }
 }
@@ -1796,10 +1796,7 @@ fn start_session_monitor(app: AppHandle) {
                                 notify::notify(
                                     &app,
                                     "Focus session complete",
-                                    &format!(
-                                        "{} has ended. Apps Zanshin closed are ready to reopen.",
-                                        active.activity.name
-                                    ),
+                                    "All blocklisted apps are closed. You can reopen them now.",
                                 );
                             }
                             let mut errors: Vec<String> = Vec::new();
@@ -1921,7 +1918,7 @@ fn start_session_monitor(app: AppHandle) {
                     &app,
                     "Focus session started",
                     &format!(
-                        "{} — {} minutes. Apps outside this session's allowed list will be closed.",
+                        "{} — {} minutes.",
                         active.activity.name, active.activity.duration_minutes
                     ),
                 );
@@ -1996,11 +1993,7 @@ fn start_session_monitor(app: AppHandle) {
                 && remaining <= 300
                 && notified_five_minute_session.as_deref() != Some(active.session_id.as_str())
             {
-                notify::notify(
-                    &app,
-                    "Five minutes left",
-                    &format!("{} ends in about 5 minutes.", active.activity.name),
-                );
+                notify::notify(&app, "Five minutes left", "5 minutes left in your session.");
                 notified_five_minute_session = Some(active.session_id.clone());
             }
 
@@ -2049,19 +2042,16 @@ fn start_session_monitor(app: AppHandle) {
             // captured for their own session already. Capture every confirmed
             // process instance before executable-level deduplication.
             let violation_result = capture_closed_app_violations(&app, &confirmed_exits);
-            if settings.notify_blocked_apps {
-                for (identity, close) in pending_processes.iter() {
-                    if !pending_before.contains(identity) {
-                        notify::notify(
-                            &app,
-                            "App closed",
-                            &format!(
-                                "{} is closing because it is not allowed during {}.",
-                                close.name, active.activity.name
-                            ),
-                        );
-                    }
-                }
+            if settings.notify_blocked_apps
+                && pending_processes
+                    .keys()
+                    .any(|identity| !pending_before.contains(identity))
+            {
+                notify::notify(
+                    &app,
+                    "Distracting apps closed",
+                    "All blocklisted apps are closed. You can reopen them when the session ends.",
+                );
             }
             // Publish confirmed closures after every pass so a restart
             // cannot lose them while the session is still running. Keep

@@ -1,6 +1,6 @@
 import { Link } from "react-router-dom";
 
-export type TopBarPage = "today" | "activities" | "stats" | "settings" | "diagnostics";
+export type TopBarPage = "today" | "activities" | "stats" | "settings";
 
 type TopBarProps = {
   page: TopBarPage;
@@ -12,7 +12,6 @@ const LINKS: { page: TopBarPage; to: string; label: string; shortcut: string }[]
   { page: "activities", to: "/all-activities", label: "Activities", shortcut: "Alt+2" },
   { page: "stats", to: "/stats", label: "History", shortcut: "Alt+3" },
   { page: "settings", to: "/settings", label: "Settings", shortcut: "Alt+4" },
-  { page: "diagnostics", to: "/diagnostics", label: "Diagnostics", shortcut: "Alt+5" },
 ];
 
 export default function TopBar({ page, sessionActive }: TopBarProps) {

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type { RefObject } from "react";
 import Dialog from "./Dialog";
@@ -6,22 +6,31 @@ import type { IntegrationStatus } from "./Settings";
 
 type OnboardingDialogProps = {
   onClose: () => void;
-  onOpenDiagnostics: () => void;
   returnFocusRef?: RefObject<HTMLElement | null>;
 };
 
 const CHROMIUM_EXTENSION_ID = /^[a-p]{32}$/;
+const POLL_MS = 3000;
 
-export default function OnboardingDialog({
-  onClose,
-  onOpenDiagnostics,
-  returnFocusRef,
-}: OnboardingDialogProps) {
+async function copyToClipboard(text: string): Promise<boolean> {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export default function OnboardingDialog({ onClose, returnFocusRef }: OnboardingDialogProps) {
   const [status, setStatus] = useState<IntegrationStatus | null>(null);
   const [extensionId, setExtensionId] = useState("");
+  const [showIdInput, setShowIdInput] = useState(false);
+  const [copied, setCopied] = useState<string | null>(null);
   const [isRegistering, setIsRegistering] = useState(false);
+  const [busyAction, setBusyAction] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
+  const timerRef = useRef<number | null>(null);
 
   const loadStatus = useCallback(() => {
     invoke<IntegrationStatus>("get_integration_status")
@@ -31,16 +40,29 @@ export default function OnboardingDialog({
 
   useEffect(() => {
     loadStatus();
+    timerRef.current = window.setInterval(loadStatus, POLL_MS);
+    return () => {
+      if (timerRef.current !== null) window.clearInterval(timerRef.current);
+    };
   }, [loadStatus]);
+
+  useEffect(() => {
+    if (!copied) return;
+    const timer = window.setTimeout(() => setCopied(null), 2500);
+    return () => window.clearTimeout(timer);
+  }, [copied]);
+
+  const copyPath = async (key: string, value: string | null | undefined) => {
+    if (!value) return;
+    if (await copyToClipboard(value)) setCopied(key);
+  };
 
   const register = async () => {
     const trimmed = extensionId.trim().toLowerCase();
     setError(null);
     setMessage(null);
     if (!CHROMIUM_EXTENSION_ID.test(trimmed)) {
-      setError(
-        "Enter the 32-character extension ID shown by Chrome, Edge, Brave, Opera, or Arc (letters a-p only).",
-      );
+      setError("Paste the 32-letter ID from your browser's extensions page.");
       return;
     }
     setIsRegistering(true);
@@ -49,7 +71,7 @@ export default function OnboardingDialog({
         extensionId: trimmed,
       });
       setStatus(updated);
-      setMessage("Native host registered. Restart your browser, then reload the extension.");
+      setMessage("Done — restart your browser.");
     } catch (registerError) {
       setError(String(registerError));
     } finally {
@@ -64,7 +86,7 @@ export default function OnboardingDialog({
     try {
       const updated = await invoke<IntegrationStatus>("register_firefox_host");
       setStatus(updated);
-      setMessage("Firefox native host registered. Restart Firefox, then reload the add-on.");
+      setMessage("Done — restart Firefox.");
     } catch (registerError) {
       setError(String(registerError));
     } finally {
@@ -73,8 +95,25 @@ export default function OnboardingDialog({
   };
 
   const connected = Boolean(status?.last_connection_at);
-  const registeredCount =
-    status?.browsers.filter((browser) => browser.registered && browser.manifest_valid).length ?? 0;
+  const alreadyRegistered =
+    (status?.browsers.some((browser) => browser.registered && browser.manifest_valid) ?? false) ||
+    connected;
+
+  /** One primary action: register whichever browser family is not yet set up. */
+  const primaryAction = async () => {
+    setBusyAction("primary");
+    setError(null);
+    setMessage(null);
+    try {
+      const updated = await invoke<IntegrationStatus>("register_firefox_host");
+      setStatus(updated);
+      setMessage("Browser guard registered — restart your browser, then open its extensions page.");
+    } catch (primaryError) {
+      setError(String(primaryError));
+    } finally {
+      setBusyAction(null);
+    }
+  };
 
   return (
     <Dialog
@@ -84,49 +123,97 @@ export default function OnboardingDialog({
       returnFocusRef={returnFocusRef}
     >
       <div className="paneltop">
-        <span className="lbl">Browser guard setup</span>
+        <span className="lbl">Website blocking</span>
         <button type="button" className="x" onClick={onClose} aria-label="Close">
           ×
         </button>
       </div>
       <h2>Block distracting websites</h2>
-      <p>
-        App blocking works on its own. To enforce each activity&apos;s website allowlist in
-        Chromium browsers (Chrome, Edge, Brave, Opera, Arc) or Firefox, load the bundled extension
-        and register the native host below.
+      <p>App blocking already works. This turns on website blocking too — about a minute.</p>
+
+      {connected ? (
+        <p className="onboarding-done" role="status">
+          ✓ Connected — website blocking is on.
+        </p>
+      ) : alreadyRegistered ? (
+        <p className="onboarding-done" role="status">
+          ✓ Registered. Open your browser's extensions page to finish loading the extension.
+        </p>
+      ) : (
+        <div className="onboarding-one">
+          <button
+            type="button"
+            className="btn"
+            disabled={busyAction === "primary"}
+            onClick={() => void primaryAction()}
+          >
+            {busyAction === "primary" ? "Connecting…" : "Connect my browser"}
+          </button>
+          <p className="field-note">
+            Registers Zanshin for Chrome, Edge, Brave, Opera, Arc, and Firefox at once. Then load
+            the extension in your browser (button below).
+          </p>
+        </div>
+      )}
+
+      <div className="onboarding-row">
+        <span>
+          <b>1 · Copy this folder</b>
+          <code className="path-box">{status?.extension_dir ?? "…"}</code>
+        </span>
+        <button
+          type="button"
+          className="btn btn-ghost"
+          disabled={!status?.extension_dir}
+          onClick={() => void copyPath("chromium", status?.extension_dir)}
+        >
+          {copied === "chromium" ? "Copied ✓" : "Copy path"}
+        </button>
+      </div>
+      <p className="field-note">
+        In Chrome, Edge, Brave, Opera, or Arc: open <code>chrome://extensions</code>, enable{" "}
+        <b>Developer mode</b>, <b>Load unpacked</b>, paste the path.
       </p>
 
-      <div className="onboarding-steps">
-        <div className="onboarding-step">
-          <b>1. Load the extension in a Chromium browser</b>
-          <p>
-            Open <code>chrome://extensions</code> (or <code>edge://extensions</code>), turn on
-            Developer mode, choose <b>Load unpacked</b>, and select:
-          </p>
-          <code className="path-box">{status?.extension_dir ?? "Extension folder not found"}</code>
+      <details className="onboarding-more">
+        <summary>Firefox instead?</summary>
+        <div className="onboarding-row">
+          <span>
+            <b>Firefox folder</b>
+            <code className="path-box">{status?.firefox_extension_dir ?? "…"}</code>
+          </span>
+          <button
+            type="button"
+            className="btn btn-ghost"
+            disabled={!status?.firefox_extension_dir}
+            onClick={() => void copyPath("firefox", status?.firefox_extension_dir)}
+          >
+            {copied === "firefox" ? "Copied ✓" : "Copy path"}
+          </button>
         </div>
-        <div className="onboarding-step">
-          <b>2. Load the add-on in Firefox</b>
-          <p>
-            Open <code>about:debugging#/runtime/this-firefox</code>, choose{" "}
-            <b>Load Temporary Add-on</b>, and select <code>manifest.json</code> in:
-          </p>
-          <code className="path-box">
-            {status?.firefox_extension_dir ?? "Firefox extension folder not found"}
-          </code>
-          <p className="field-note">
-            Temporary add-ons are removed when Firefox restarts; re-load the folder or install a
-            signed build after restarting.
-          </p>
-        </div>
-        <div className="onboarding-step">
-          <b>3. Register the native host</b>
+        <p className="field-note">
+          Open <code>about:debugging#/runtime/this-firefox</code> → <b>Load Temporary Add-on</b>{" "}
+          → pick <code>manifest.json</code> in that folder. It resets when Firefox restarts.
+        </p>
+        <button
+          type="button"
+          className="btn btn-ghost"
+          disabled={isRegistering}
+          onClick={() => void registerFirefox()}
+        >
+          Register Firefox host
+        </button>
+      </details>
+
+      <details className="onboarding-more">
+        <summary>Need to paste an extension ID?</summary>
+        {showIdInput ? (
           <div className="onboarding-register">
             <input
               type="text"
               value={extensionId}
               spellCheck={false}
-              placeholder="Chromium extension ID (32 letters a-p)"
+              placeholder="32-letter ID from the extensions page"
               aria-label="Extension ID"
               onChange={(event) => setExtensionId(event.target.value)}
             />
@@ -136,54 +223,32 @@ export default function OnboardingDialog({
               disabled={isRegistering}
               onClick={() => void register()}
             >
-              {isRegistering ? "Registering..." : "Register Chromium"}
+              {isRegistering ? "Registering…" : "Register"}
             </button>
           </div>
+        ) : (
           <button
             type="button"
-            className="btn"
-            disabled={isRegistering}
-            onClick={() => void registerFirefox()}
+            className="btn btn-ghost"
+            onClick={() => setShowIdInput(true)}
           >
-            Register Firefox host
+            Paste extension ID
           </button>
-          {error && (
-            <p role="alert" className="callout alert">
-              {error}
-            </p>
-          )}
-          {message && (
-            <p role="status" className="field-note">
-              {message}
-            </p>
-          )}
-        </div>
-        <div className="onboarding-step">
-          <b>4. Restart the browser and check connection</b>
-          <p>
-            The extension popup should show <b>Connected</b>. Current status:
-          </p>
-          <ul className="onboarding-status">
-            <li className={status?.host_executable_present ? "ok" : "warn"}>
-              Native host executable: {status?.host_executable_present ? "found" : "missing"}
-            </li>
-            <li className={registeredCount > 0 ? "ok" : "warn"}>
-              Browser registrations valid: {registeredCount}
-            </li>
-            <li className={connected ? "ok" : "warn"}>
-              Extension connected:{" "}
-              {status?.last_connection_at
-                ? new Date(status.last_connection_at * 1000).toLocaleString()
-                : "not yet detected"}
-            </li>
-          </ul>
-        </div>
-      </div>
+        )}
+      </details>
+
+      {error && (
+        <p role="alert" className="callout alert onboarding-msg">
+          {error}
+        </p>
+      )}
+      {message && (
+        <p role="status" className="field-note onboarding-msg">
+          {message}
+        </p>
+      )}
 
       <div className="actions">
-        <button type="button" className="textlink" onClick={onOpenDiagnostics}>
-          Open diagnostics
-        </button>
         <button type="button" className="btn" onClick={onClose}>
           Done
         </button>
