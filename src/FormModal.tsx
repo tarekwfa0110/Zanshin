@@ -14,11 +14,11 @@ const APP_SOURCE_LABELS: Record<string, string> = {
   other: "Other",
 };
 
-const WEBSITE_SOURCE_ORDER = ["activity", "bookmark", "suggested", "other"];
+const WEBSITE_SOURCE_ORDER = ["tab", "activity", "bookmark", "other"];
 const WEBSITE_SOURCE_LABELS: Record<string, string> = {
+  tab: "Open tabs in your browser",
   activity: "Used in your activities",
   bookmark: "Browser bookmarks",
-  suggested: "Suggested sites",
   other: "Other",
 };
 
@@ -109,6 +109,7 @@ function FormModal({
         label: candidate.name,
         detail: candidate.exe,
         source: candidate.source,
+        icon: candidate.icon,
       })),
     [appCandidates],
   );
@@ -120,6 +121,8 @@ function FormModal({
         label: candidate.domain,
         detail: candidate.title,
         source: candidate.source,
+        icon: candidate.icon,
+        active: candidate.active,
       })),
     [websiteCandidates],
   );
@@ -222,6 +225,7 @@ function FormModal({
           sourceLabels={APP_SOURCE_LABELS}
           placeholder="Search apps or type an executable, e.g. zed.exe"
           freeTextLabel="Add app"
+          iconKind="app"
           disabled={isSubmitting}
           footer={
             <p className="field-hint">
@@ -242,8 +246,10 @@ function FormModal({
           onRetry={() => loadWebsites(includeBookmarks)}
           sourceOrder={WEBSITE_SOURCE_ORDER}
           sourceLabels={WEBSITE_SOURCE_LABELS}
-          placeholder="Search domains or type one, e.g. github.com"
+          placeholder="Search open tabs or type a domain, e.g. github.com"
           freeTextLabel="Add site"
+          iconKind="website"
+          emptyNote="Open tabs from your configured browser will appear here once the browser guard is connected. You can still type a domain above."
           disabled={isSubmitting}
           footer={
             <>
@@ -258,9 +264,10 @@ function FormModal({
                 Include bookmarks from Chrome, Edge and Firefox
               </label>
               <p className="field-hint">
-                Enter domains separated by commas. Subdomains are included automatically.
-                Bookmarks are read locally and only domains/titles are shown; nothing leaves
-                this device.
+                Open tabs and their icons come from the browser guard (incognito tabs are
+                skipped). Enter domains separated by commas; subdomains are included
+                automatically. Bookmarks are read locally and only domains/titles are shown;
+                nothing leaves this device.
               </p>
             </>
           }

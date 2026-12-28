@@ -312,20 +312,46 @@ button.chip-button:hover { border-color: var(--vermilion); color: var(--vermilio
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .picker-add:hover { border-color: var(--vermilion); color: var(--vermilion); }
-.picker-list { margin-top: 8px; max-height: 190px; overflow-y: auto; border-top: 1px solid var(--line-soft); border-bottom: 1px solid var(--line-soft); }
+.picker-list { margin-top: 8px; max-height: 220px; overflow-y: auto; border-top: 1px solid var(--line-soft); border-bottom: 1px solid var(--line-soft); }
 .picker-group + .picker-group { border-top: 1px solid var(--line-soft); }
 .picker-group-title { padding: 8px 0 4px; font: 500 9px var(--sans); letter-spacing: .18em; text-transform: uppercase; color: var(--muted); }
-.picker-options { display: flex; flex-wrap: wrap; gap: 6px; padding-bottom: 9px; }
+.picker-options { display: flex; flex-direction: column; align-items: stretch; gap: 2px; padding-bottom: 9px; }
 .picker-option {
-  display: inline-flex; align-items: baseline; gap: 6px; max-width: 100%;
-  padding: 5px 9px; border: 1px solid var(--line); border-radius: 2px;
-  background: rgba(255, 253, 247, .5); cursor: pointer; text-align: left;
+  display: flex; align-items: center; gap: 9px; width: 100%; max-width: 100%;
+  padding: 5px 7px; border: 1px solid transparent; border-radius: 4px;
+  background: transparent; cursor: pointer; text-align: left;
   font: 400 12.5px var(--sans); color: #4a4438;
 }
-.picker-option:hover { border-color: var(--vermilion); color: var(--vermilion); }
+.picker-option:hover { border-color: var(--line); background: rgba(255, 253, 247, .65); color: var(--vermilion); }
 .picker-option:disabled { cursor: not-allowed; opacity: .5; }
+.picker-option-text { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
 .picker-option-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .picker-option-detail { font-size: 10.5px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.picker-option-active {
+  margin-left: auto; flex: 0 0 auto; padding: 2px 6px; border-radius: 999px;
+  background: rgba(196, 62, 36, .12); font: 600 9px/1.2 var(--sans);
+  letter-spacing: .12em; text-transform: uppercase; color: var(--vermilion);
+}
+.picker-icon {
+  position: relative; flex: 0 0 22px; width: 22px; height: 22px; border-radius: 5px;
+  display: inline-flex; align-items: center; justify-content: center; overflow: hidden;
+  border: 1px solid var(--line-soft); background: rgba(74, 68, 56, .06);
+}
+.picker-icon-website { border-radius: 50%; }
+.picker-icon-fallback {
+  font: 600 10px/1 var(--sans); color: var(--muted); text-transform: uppercase;
+}
+.picker-icon img {
+  position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain;
+  background: var(--sheet);
+}
+.chip-remove .picker-icon {
+  flex-basis: 16px; width: 16px; height: 16px; border: 0; border-radius: 4px;
+  background: transparent;
+}
+.chip-remove .picker-icon-website { border-radius: 50%; }
+.chip-remove .picker-icon-fallback { font-size: 8.5px; }
+.chip-remove .picker-icon img { background: transparent; }
 .picker-note { margin: 6px 0 0; font: 400 11.5px/1.6 var(--sans); color: var(--muted); }
 .picker-retry { margin-left: 8px; font: 500 11.5px var(--sans); }
 .checkbox-row { display: flex; align-items: center; gap: 8px; margin-top: 12px; font: 400 12px/1.5 var(--sans); color: #4a4438; cursor: pointer; }

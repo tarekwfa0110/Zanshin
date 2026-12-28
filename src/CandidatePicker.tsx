@@ -6,7 +6,11 @@ export type PickerCandidate = {
   label: string;
   detail?: string | null;
   source: string;
+  icon?: string | null;
+  active?: boolean;
 };
+
+type IconKind = "app" | "website";
 
 type CandidatePickerProps = {
   id: string;
@@ -21,9 +25,41 @@ type CandidatePickerProps = {
   sourceLabels: Record<string, string>;
   placeholder: string;
   freeTextLabel: string;
+  iconKind?: IconKind;
+  emptyNote?: string;
   disabled?: boolean;
   footer?: ReactNode;
 };
+
+function CandidateIcon({
+  icon,
+  label,
+  kind,
+}: {
+  icon?: string | null;
+  label: string;
+  kind: IconKind;
+}) {
+  const letter = (label.trim().match(/[A-Za-z0-9]/)?.[0] ?? "?").toUpperCase();
+  return (
+    <span className={`picker-icon picker-icon-${kind}`} aria-hidden="true">
+      <span className="picker-icon-fallback">{letter}</span>
+      {icon && (
+        <img
+          key={icon}
+          src={icon}
+          alt=""
+          loading="lazy"
+          referrerPolicy="no-referrer"
+          draggable={false}
+          onError={(event) => {
+            event.currentTarget.style.display = "none";
+          }}
+        />
+      )}
+    </span>
+  );
+}
 
 function matchesQuery(candidate: PickerCandidate, query: string): boolean {
   if (!query) return true;
@@ -48,6 +84,8 @@ export default function CandidatePicker({
   sourceLabels,
   placeholder,
   freeTextLabel,
+  iconKind = "app",
+  emptyNote,
   disabled = false,
   footer,
 }: CandidatePickerProps) {
@@ -62,8 +100,8 @@ export default function CandidatePicker({
     return map;
   }, [candidates]);
 
-  const labelForValue = (value: string) =>
-    candidateByValue.get(value.toLowerCase())?.label ?? value;
+  const candidateForValue = (value: string) => candidateByValue.get(value.toLowerCase());
+  const labelForValue = (value: string) => candidateForValue(value)?.label ?? value;
 
   const trimmedQuery = query.trim();
   const normalizedQuery = trimmedQuery.toLowerCase();
@@ -159,19 +197,28 @@ export default function CandidatePicker({
       </label>
       {selected.length > 0 && (
         <div className="picker-selected" aria-label={`${label} selected`}>
-          {selected.map((value) => (
-            <button
-              key={value}
-              type="button"
-              className="chip chip-remove"
-              onClick={() => removeValue(value)}
-              disabled={disabled}
-              aria-label={`Remove ${labelForValue(value)}`}
-              title={`Remove ${labelForValue(value)}`}
-            >
-              {labelForValue(value)} <b aria-hidden="true">×</b>
-            </button>
-          ))}
+          {selected.map((value) => {
+            const candidate = candidateForValue(value);
+            const displayLabel = labelForValue(value);
+            return (
+              <button
+                key={value}
+                type="button"
+                className="chip chip-remove"
+                onClick={() => removeValue(value)}
+                disabled={disabled}
+                aria-label={`Remove ${displayLabel}`}
+                title={`Remove ${displayLabel}`}
+              >
+                <CandidateIcon
+                  icon={candidate?.icon}
+                  label={displayLabel}
+                  kind={iconKind}
+                />
+                {displayLabel} <b aria-hidden="true">×</b>
+              </button>
+            );
+          })}
         </div>
       )}
       <div className="picker-search">
@@ -226,7 +273,9 @@ export default function CandidatePicker({
         </div>
       )}
       {!loading && !error && candidates.length === 0 && (
-        <p className="picker-note">No suggestions found — type a value above.</p>
+        <p className="picker-note">
+          {emptyNote ?? "No suggestions found — type a value above."}
+        </p>
       )}
       {!loading && !error && candidates.length > 0 && (
         <div className="picker-list" role="group" aria-label={`${label} suggestions`}>
@@ -252,9 +301,19 @@ export default function CandidatePicker({
                       onMouseDown={(event) => event.preventDefault()}
                       disabled={disabled}
                     >
-                      <span className="picker-option-label">{candidate.label}</span>
-                      {candidate.detail && (
-                        <span className="picker-option-detail">{candidate.detail}</span>
+                      <CandidateIcon
+                        icon={candidate.icon}
+                        label={candidate.label}
+                        kind={iconKind}
+                      />
+                      <span className="picker-option-text">
+                        <span className="picker-option-label">{candidate.label}</span>
+                        {candidate.detail && (
+                          <span className="picker-option-detail">{candidate.detail}</span>
+                        )}
+                      </span>
+                      {candidate.active && (
+                        <span className="picker-option-active">Active</span>
                       )}
                     </button>
                   ))}

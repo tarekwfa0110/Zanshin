@@ -7,7 +7,14 @@ const sourceDir = path.join(repoRoot, "extension");
 const targetDir = path.join(repoRoot, "extension-firefox");
 
 export const FIREFOX_ADDON_ID = "zanshin-focus-guard@zanshin.local";
-const COPIED_FILES = ["rules.js", "service-worker.js", "popup.html", "popup.js", "popup.css"];
+const COPIED_FILES = [
+  "rules.js",
+  "tabs.js",
+  "service-worker.js",
+  "popup.html",
+  "popup.js",
+  "popup.css",
+];
 
 async function buildFirefoxManifest() {
   const sourceManifest = JSON.parse(
@@ -18,7 +25,9 @@ async function buildFirefoxManifest() {
     name: sourceManifest.name,
     version: sourceManifest.version,
     description: sourceManifest.description,
-    permissions: sourceManifest.permissions,
+    // `favicon` is a Chromium-only API; Firefox exposes icons through
+    // tabs.Tab.favIconUrl instead.
+    permissions: sourceManifest.permissions.filter((permission) => permission !== "favicon"),
     background: {
       scripts: ["service-worker.js"],
       type: "module",

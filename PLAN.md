@@ -134,17 +134,27 @@ Merge, dedupe by exe name, grouped in the UI:
 Display names are upgraded from running/installed metadata while the primary
 source group follows Running > Installed > Shortcut; protected processes are
 filtered out so the picker never suggests something enforcement cannot close.
-Later: real icons via `SHGetFileInfoW`; Store apps via
-`Windows.Management.Deployment.PackageManager` (WinRT) if needed.
+App icons are extracted from each executable with `SHGetFileInfoW`, converted
+to 32-bit RGBA, PNG-encoded, cached in memory, and returned as data URLs.
+Later: Store apps via `Windows.Management.Deployment.PackageManager` (WinRT)
+if needed.
 
 ### Websites (`get_website_candidates`)
-1. Domains already used in other activities (canonicalized).
-2. Browser bookmarks, read-only and opt-in: Chrome/Edge `Bookmarks` JSON
+1. Currently open tabs reported by the connected browser extension through the
+   native host (active tab of the focused window first, incognito skipped).
+   The extension sends bounded local reports (`report_tabs`) with URL, title,
+   and icon; the native host writes them atomically per extension/process and
+   the app accepts only fresh reports (2 minutes).
+2. Domains already used in other activities (canonicalized).
+3. Browser bookmarks, read-only and opt-in: Chrome/Edge `Bookmarks` JSON
    under the user-data dir; Firefox `places.sqlite` (copy-then-read,
    `moz_places` domains only, via bundled SQLite).
-3. A small bundled list of common study/work domains.
-Bookmarks are only read after the user ticks the opt-in checkbox; the picker
-groups suggestions by source and supports search and free-text entry.
+Chromium icons use the local `_favicon` cache returned as data URLs; Firefox
+icons use the data URIs exposed by `tab.favIconUrl`. Tabs without an icon fall
+back to a letter badge, and the desktop app never fetches remote favicons. The
+static suggested-site list was removed. Bookmarks are only read after the user ticks the opt-in checkbox;
+the picker groups suggestions by source (Open tabs > Used in your activities >
+Browser bookmarks) with icons and supports search and free-text entry.
 Never read browsing history silently; manual domain entry and existing
 validation stay.
 

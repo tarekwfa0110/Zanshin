@@ -13,7 +13,7 @@
     "preview": "vite preview",
     "tauri": "tauri",
     "tauri:build:release": "tauri build --config src-tauri/tauri.updater.conf.json",
-    "test:extension": "node --test extension/tests/rules.test.mjs extension/tests/firefox-variant.test.mjs",
+    "test:extension": "node --test extension/tests/rules.test.mjs extension/tests/firefox-variant.test.mjs extension/tests/tabs.test.mjs",
     "test:recommender": "node --test --experimental-strip-types tests/recommender.test.ts"
   },
   "dependencies": {

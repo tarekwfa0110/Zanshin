@@ -12,12 +12,15 @@ export type AppCandidate = {
     name: string;
     source: string;
     path?: string | null;
+    icon?: string | null;
 };
 
 export type WebsiteCandidate = {
     domain: string;
     title?: string | null;
     source: string;
+    icon?: string | null;
+    active?: boolean;
 };
 
 export type WindowPlacement = {

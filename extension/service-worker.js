@@ -1,8 +1,24 @@
 import { createSessionRules } from "./rules.js";
+import {
+  MAX_TAB_ICON_LENGTH,
+  selectOpenTabs,
+  trimReportedTabs,
+} from "./tabs.js";
 
 const ext = globalThis.browser ?? globalThis.chrome;
+const isFirefox = (() => {
+  try {
+    return ext.runtime.getURL("").startsWith("moz-extension://");
+  } catch {
+    return false;
+  }
+})();
 const NATIVE_HOST = "com.tarek.zanshin";
 const POLL_INTERVAL_MS = 2000;
+const TAB_REPORT_DEBOUNCE_MS = 400;
+const TAB_REPORT_INTERVAL_MS = 30000;
+const TAB_ICON_SIZE = 32;
+const TAB_ICON_CACHE_LIMIT = 256;
 const APPLIED_SESSION_KEY = "zanshinAppliedSession";
 const EXPIRY_ALARM = "zanshin-session-expiry";
 const MAX_TIMEOUT_MS = 2_147_483_647;
@@ -10,9 +26,13 @@ let nativePort = null;
 let pollTimer = null;
 let reconnectTimer = null;
 let expiryTimer = null;
+let tabReportInterval = null;
+let tabReportDebounce = null;
 let isConnecting = false;
 let lastAppliedSession = null;
+let lastTabReportJson = "";
 let operationQueue = Promise.resolve();
+const tabIconCache = new Map();
 
 function enqueueOperation(operation) {
   const result = operationQueue.then(() => operation());
@@ -218,6 +238,116 @@ function requestState() {
   }
 }
 
+function cacheTabIcon(key, value) {
+  if (tabIconCache.size >= TAB_ICON_CACHE_LIMIT) {
+    const oldest = tabIconCache.keys().next().value;
+    if (oldest !== undefined) tabIconCache.delete(oldest);
+  }
+  tabIconCache.set(key, value);
+}
+
+function blobToDataUrl(blob) {
+  return blob.arrayBuffer().then((buffer) => {
+    const bytes = new Uint8Array(buffer);
+    let binary = "";
+    const chunk = 0x8000;
+    for (let index = 0; index < bytes.length; index += chunk) {
+      binary += String.fromCharCode(...bytes.subarray(index, index + chunk));
+    }
+    const type = blob.type?.startsWith("image/") ? blob.type : "image/png";
+    return `data:${type};base64,${btoa(binary)}`;
+  });
+}
+
+async function fetchIconDataUrl(url) {
+  const response = await fetch(url);
+  if (!response.ok) return null;
+  const blob = await response.blob();
+  if (blob.size === 0 || blob.size > 8192) return null;
+  const dataUrl = await blobToDataUrl(blob);
+  return dataUrl.length <= MAX_TAB_ICON_LENGTH ? dataUrl : null;
+}
+
+function validIconValue(value) {
+  if (typeof value !== "string" || value.length > MAX_TAB_ICON_LENGTH) return null;
+  if (value.startsWith("data:image/")) return value;
+  return null;
+}
+
+async function resolveTabIcon(tab) {
+  if (!isFirefox) {
+    // Chromium's favicon API reads the browser's local icon cache, so icons
+    // work offline and never load remote URLs in the desktop webview.
+    const cacheKey = `chromium:${tab.url}`;
+    if (tabIconCache.has(cacheKey)) return tabIconCache.get(cacheKey);
+    try {
+      const iconUrl = new URL(ext.runtime.getURL("/_favicon/"));
+      iconUrl.searchParams.set("pageUrl", tab.url);
+      iconUrl.searchParams.set("size", String(TAB_ICON_SIZE));
+      const icon = await fetchIconDataUrl(iconUrl.href);
+      if (icon) {
+        cacheTabIcon(cacheKey, icon);
+        return icon;
+      }
+    } catch {
+      // Fall through to the tab's own favicon URL.
+    }
+    return validIconValue(tab.favIconUrl);
+  }
+  // Firefox exposes favicons as data URIs, which are sent as-is. Remote
+  // favicon URLs are skipped so the desktop app never fetches web content.
+  return validIconValue(tab.favIconUrl);
+}
+
+async function reportTabs() {
+  const port = nativePort;
+  if (!port) return;
+  let focusedWindowId = null;
+  try {
+    const focused = await ext.windows.getLastFocused();
+    focusedWindowId = focused?.id ?? null;
+  } catch {
+    focusedWindowId = null;
+  }
+  let tabs;
+  try {
+    tabs = await ext.tabs.query({});
+  } catch {
+    return;
+  }
+  if (nativePort !== port) return;
+  const selected = selectOpenTabs(tabs, focusedWindowId);
+  const reportedTabs = await Promise.all(
+    selected.map(async (tab) => {
+      const icon = await resolveTabIcon(tab).catch(() => null);
+      return {
+        url: tab.url,
+        title: tab.title,
+        active: tab.active,
+        ...(icon ? { icon } : {}),
+      };
+    }),
+  );
+  const trimmed = trimReportedTabs(reportedTabs);
+  const reportJson = JSON.stringify(trimmed);
+  if (reportJson === lastTabReportJson) return;
+  if (nativePort !== port) return;
+  try {
+    port.postMessage({ type: "report_tabs", tabs: trimmed });
+    lastTabReportJson = reportJson;
+  } catch {
+    // The port's disconnect handler will reconnect and report again.
+  }
+}
+
+function scheduleTabReport(delay = TAB_REPORT_DEBOUNCE_MS) {
+  if (tabReportDebounce) clearTimeout(tabReportDebounce);
+  tabReportDebounce = setTimeout(() => {
+    tabReportDebounce = null;
+    void reportTabs().catch(() => {});
+  }, delay);
+}
+
 function connect() {
   if (isConnecting || nativePort) return;
   isConnecting = true;
@@ -227,6 +357,7 @@ function connect() {
     const port = ext.runtime.connectNative(NATIVE_HOST);
     nativePort = port;
     isConnecting = false;
+    lastTabReportJson = "";
 
     port.onMessage.addListener((message) => {
       void enqueueOperation(() => applySnapshot(message)).catch((error) => {
@@ -243,8 +374,13 @@ function connect() {
       const error = ext.runtime.lastError?.message || "Native host disconnected.";
       nativePort = null;
       isConnecting = false;
+      lastTabReportJson = "";
       if (pollTimer) clearInterval(pollTimer);
       pollTimer = null;
+      if (tabReportInterval) clearInterval(tabReportInterval);
+      tabReportInterval = null;
+      if (tabReportDebounce) clearTimeout(tabReportDebounce);
+      tabReportDebounce = null;
       void publishStatus({ connected: false, healthy: false, active: false, error });
       if (reconnectTimer) clearTimeout(reconnectTimer);
       reconnectTimer = setTimeout(connect, 5000);
@@ -252,9 +388,13 @@ function connect() {
 
     requestState();
     pollTimer = setInterval(requestState, POLL_INTERVAL_MS);
+    scheduleTabReport(0);
+    tabReportInterval = setInterval(() => scheduleTabReport(0), TAB_REPORT_INTERVAL_MS);
   } catch (error) {
     nativePort = null;
     isConnecting = false;
+    if (tabReportInterval) clearInterval(tabReportInterval);
+    tabReportInterval = null;
     void publishStatus({ connected: false, healthy: false, active: false, error: String(error) });
     if (reconnectTimer) clearTimeout(reconnectTimer);
     reconnectTimer = setTimeout(connect, 5000);
@@ -293,5 +433,16 @@ ext.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     return true;
   }
 });
+
+for (const event of [
+  ext.tabs?.onCreated,
+  ext.tabs?.onRemoved,
+  ext.tabs?.onUpdated,
+  ext.tabs?.onActivated,
+  ext.tabs?.onReplaced,
+  ext.windows?.onFocusChanged,
+]) {
+  event?.addListener(() => scheduleTabReport());
+}
 
 connectWhenReady();

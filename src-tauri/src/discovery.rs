@@ -4,19 +4,20 @@
 //! when the user explicitly opts in, and only domains/titles are returned.
 
 use crate::activity::{canonicalize_allowed_websites, normalize_website_domain};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     fs,
     path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 const SOURCE_RUNNING: &str = "running";
 const SOURCE_INSTALLED: &str = "installed";
 const SOURCE_SHORTCUT: &str = "shortcut";
+const SOURCE_TAB: &str = "tab";
 const SOURCE_ACTIVITY: &str = "activity";
 const SOURCE_BOOKMARK: &str = "bookmark";
-const SOURCE_SUGGESTED: &str = "suggested";
 
 const NAME_RANK_STEM: u8 = 5;
 const NAME_RANK_RUNNING_DESCRIPTION: u8 = 12;
@@ -24,34 +25,11 @@ const NAME_RANK_APP_PATHS_DESCRIPTION: u8 = 15;
 const NAME_RANK_SHORTCUT: u8 = 20;
 const NAME_RANK_UNINSTALL: u8 = 30;
 
-const SOURCE_SUGGESTED_WEBSITES: &[(&str, &str)] = &[
-    ("github.com", "GitHub"),
-    ("docs.rs", "docs.rs"),
-    ("crates.io", "crates.io"),
-    ("rust-lang.org", "Rust"),
-    ("learn.microsoft.com", "Microsoft Learn"),
-    ("developer.mozilla.org", "MDN Web Docs"),
-    ("stackoverflow.com", "Stack Overflow"),
-    ("wikipedia.org", "Wikipedia"),
-    ("arxiv.org", "arXiv"),
-    ("scholar.google.com", "Google Scholar"),
-    ("khanacademy.org", "Khan Academy"),
-    ("coursera.org", "Coursera"),
-    ("edx.org", "edX"),
-    ("leetcode.com", "LeetCode"),
-    ("hackerrank.com", "HackerRank"),
-    ("notion.so", "Notion"),
-    ("figma.com", "Figma"),
-    ("docs.google.com", "Google Docs"),
-    ("drive.google.com", "Google Drive"),
-    ("calendar.google.com", "Google Calendar"),
-    ("mail.google.com", "Gmail"),
-    ("claude.ai", "Claude"),
-    ("chatgpt.com", "ChatGPT"),
-    ("youtube.com", "YouTube"),
-    ("news.ycombinator.com", "Hacker News"),
-    ("medium.com", "Medium"),
-];
+const OPEN_TABS_MAX_AGE_SECS: u64 = 120;
+const OPEN_TABS_MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_TAB_URL_BYTES: usize = 4096;
+const MAX_TAB_TITLE_CHARS: usize = 300;
+const MAX_TAB_ICON_BYTES: usize = 16_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AppCandidate {
@@ -60,6 +38,8 @@ pub struct AppCandidate {
     pub source: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -68,6 +48,37 @@ pub struct WebsiteCandidate {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     pub source: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    pub active: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenTab {
+    pub url: String,
+    pub title: Option<String>,
+    pub icon: Option<String>,
+    pub active: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct StoredOpenTabsFile {
+    #[serde(default)]
+    reported_at: u64,
+    #[serde(default)]
+    tabs: Vec<StoredOpenTab>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct StoredOpenTab {
+    #[serde(default)]
+    url: String,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    icon: Option<String>,
+    #[serde(default)]
+    active: bool,
 }
 
 struct AppSeed {
@@ -92,9 +103,9 @@ fn source_rank(source: &str) -> u8 {
         SOURCE_RUNNING => 0,
         SOURCE_INSTALLED => 1,
         SOURCE_SHORTCUT => 2,
-        SOURCE_ACTIVITY => 0,
-        SOURCE_BOOKMARK => 1,
-        SOURCE_SUGGESTED => 2,
+        SOURCE_TAB => 0,
+        SOURCE_ACTIVITY => 1,
+        SOURCE_BOOKMARK => 2,
         _ => 3,
     }
 }
@@ -190,6 +201,7 @@ fn merge_app_seeds(seeds: Vec<AppSeed>) -> Vec<AppCandidate> {
             name: entry.name,
             source: entry.source.to_string(),
             path: entry.path,
+            icon: None,
         })
         .collect();
     candidates.sort_by(|a, b| {
@@ -455,79 +467,233 @@ fn collect_firefox_bookmarks(out: &mut Vec<(String, String)>) {
 #[cfg(not(windows))]
 fn collect_firefox_bookmarks(_out: &mut Vec<(String, String)>) {}
 
+struct WebsiteEntry {
+    source_rank: u8,
+    source: &'static str,
+    title: Option<String>,
+    title_rank: u8,
+    icon: Option<String>,
+    icon_rank: u8,
+    active: bool,
+}
+
+#[derive(Default)]
+struct WebsiteMerge {
+    title: Option<String>,
+    title_rank: u8,
+    icon: Option<String>,
+    icon_rank: u8,
+    active: bool,
+}
+
+fn merge_website_entry(
+    merged: &mut HashMap<String, WebsiteEntry>,
+    domain: String,
+    source: &'static str,
+    incoming: WebsiteMerge,
+) {
+    let rank = source_rank(source);
+    let title = incoming
+        .title
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    let icon = incoming
+        .icon
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    match merged.get_mut(&domain) {
+        Some(existing) => {
+            if rank < existing.source_rank {
+                existing.source_rank = rank;
+                existing.source = source;
+            }
+            if let Some(title) = title {
+                if incoming.title_rank > existing.title_rank {
+                    existing.title = Some(title);
+                    existing.title_rank = incoming.title_rank;
+                }
+            }
+            if let Some(icon) = icon {
+                if incoming.icon_rank > existing.icon_rank {
+                    existing.icon = Some(icon);
+                    existing.icon_rank = incoming.icon_rank;
+                }
+            }
+            existing.active |= incoming.active;
+        }
+        None => {
+            let title_rank = if title.is_some() {
+                incoming.title_rank
+            } else {
+                0
+            };
+            let icon_rank = if icon.is_some() {
+                incoming.icon_rank
+            } else {
+                0
+            };
+            merged.insert(
+                domain,
+                WebsiteEntry {
+                    source_rank: rank,
+                    source,
+                    title,
+                    title_rank,
+                    icon,
+                    icon_rank,
+                    active: incoming.active,
+                },
+            );
+        }
+    }
+}
+
+fn sanitize_tab_icon(icon: Option<String>) -> Option<String> {
+    let icon = icon?.trim().to_string();
+    if icon.len() > MAX_TAB_ICON_BYTES || icon.chars().any(|character| character.is_control()) {
+        return None;
+    }
+    if icon.starts_with("data:image/") && icon.contains(',') {
+        Some(icon)
+    } else {
+        None
+    }
+}
+
+fn parse_stored_open_tabs(contents: &str, now: u64) -> Vec<OpenTab> {
+    let Ok(stored) = serde_json::from_str::<StoredOpenTabsFile>(contents) else {
+        return Vec::new();
+    };
+    if stored.reported_at == 0 || now.saturating_sub(stored.reported_at) > OPEN_TABS_MAX_AGE_SECS {
+        return Vec::new();
+    }
+    stored
+        .tabs
+        .into_iter()
+        .filter_map(|tab| {
+            let url = tab.url.trim();
+            if url.is_empty()
+                || url.len() > MAX_TAB_URL_BYTES
+                || !(url.starts_with("https://") || url.starts_with("http://"))
+                || url.chars().any(|character| character.is_control())
+            {
+                return None;
+            }
+            let title: String = tab
+                .title
+                .unwrap_or_default()
+                .trim()
+                .chars()
+                .filter(|character| !character.is_control())
+                .take(MAX_TAB_TITLE_CHARS)
+                .collect();
+            Some(OpenTab {
+                url: url.to_string(),
+                title: (!title.is_empty()).then_some(title),
+                icon: sanitize_tab_icon(tab.icon),
+                active: tab.active,
+            })
+        })
+        .collect()
+}
+
+fn collect_open_tabs() -> Vec<OpenTab> {
+    let Some(dir) = crate::integration::native_host_dir().map(|path| path.join("open_tabs")) else {
+        return Vec::new();
+    };
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let mut tabs = Vec::new();
+    for entry in entries.flatten().take(64) {
+        let path = entry.path();
+        if path.extension().and_then(|value| value.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(metadata) = fs::metadata(&path) else {
+            continue;
+        };
+        if !metadata.is_file() || metadata.len() > OPEN_TABS_MAX_FILE_BYTES {
+            continue;
+        }
+        let Ok(contents) = fs::read_to_string(&path) else {
+            continue;
+        };
+        tabs.extend(parse_stored_open_tabs(&contents, now));
+    }
+    tabs
+}
+
 fn merge_website_entries(
     existing_domains: &[String],
     bookmarks: &[(String, String)],
+    open_tabs: &[OpenTab],
 ) -> Vec<WebsiteCandidate> {
-    // domain -> (source_rank, source, title, title_rank)
-    let mut merged: HashMap<String, (u8, &'static str, Option<String>, u8)> = HashMap::new();
-    let push =
-        |domain: String,
-         title: Option<String>,
-         title_rank: u8,
-         source: &'static str,
-         merged: &mut HashMap<String, (u8, &'static str, Option<String>, u8)>| {
-            let rank = source_rank(source);
-            match merged.get_mut(&domain) {
-                Some(existing) => {
-                    if rank < existing.0 {
-                        existing.0 = rank;
-                        existing.1 = source;
-                    }
-                    let incoming_title = title
-                        .map(|value| value.trim().to_string())
-                        .filter(|value| !value.is_empty());
-                    if let Some(title) = incoming_title {
-                        if title_rank > existing.3 {
-                            existing.2 = Some(title);
-                            existing.3 = title_rank;
-                        }
-                    }
-                }
-                None => {
-                    let title = title
-                        .map(|value| value.trim().to_string())
-                        .filter(|value| !value.is_empty());
-                    let title_rank = if title.is_some() { title_rank } else { 0 };
-                    merged.insert(domain, (rank, source, title, title_rank));
-                }
-            }
-        };
+    let mut merged: HashMap<String, WebsiteEntry> = HashMap::new();
 
     for domain in canonicalize_allowed_websites(existing_domains) {
-        push(domain, None, 0, SOURCE_ACTIVITY, &mut merged);
+        merge_website_entry(
+            &mut merged,
+            domain,
+            SOURCE_ACTIVITY,
+            WebsiteMerge::default(),
+        );
+    }
+
+    for tab in open_tabs {
+        let Some(domain) = bookmark_domain(&tab.url) else {
+            continue;
+        };
+        // The active tab's title/icon wins over other tabs on the same domain.
+        let rank = if tab.active { 3 } else { 2 };
+        merge_website_entry(
+            &mut merged,
+            domain,
+            SOURCE_TAB,
+            WebsiteMerge {
+                title: tab.title.clone(),
+                title_rank: rank,
+                icon: sanitize_tab_icon(tab.icon.clone()),
+                icon_rank: rank,
+                active: tab.active,
+            },
+        );
     }
 
     for (url, title) in bookmarks {
         let Some(domain) = bookmark_domain(url) else {
             continue;
         };
-        push(domain, Some(title.clone()), 2, SOURCE_BOOKMARK, &mut merged);
-    }
-
-    for &(domain, label) in SOURCE_SUGGESTED_WEBSITES {
-        if let Ok(domain) = normalize_website_domain(domain) {
-            push(
-                domain,
-                Some(label.to_string()),
-                1,
-                SOURCE_SUGGESTED,
-                &mut merged,
-            );
-        }
+        merge_website_entry(
+            &mut merged,
+            domain,
+            SOURCE_BOOKMARK,
+            WebsiteMerge {
+                title: Some(title.clone()),
+                title_rank: 1,
+                ..WebsiteMerge::default()
+            },
+        );
     }
 
     let mut candidates: Vec<WebsiteCandidate> = merged
         .into_iter()
-        .map(|(domain, (_, source, title, _))| WebsiteCandidate {
+        .map(|(domain, entry)| WebsiteCandidate {
             domain,
-            title,
-            source: source.to_string(),
+            title: entry.title,
+            source: entry.source.to_string(),
+            icon: entry.icon,
+            active: entry.active,
         })
         .collect();
     candidates.sort_by(|a, b| {
         source_rank(&a.source)
             .cmp(&source_rank(&b.source))
+            .then_with(|| b.active.cmp(&a.active))
             .then_with(|| a.domain.cmp(&b.domain))
     });
     candidates.truncate(2_000);
@@ -543,11 +709,18 @@ mod platform {
         NAME_RANK_SHORTCUT, NAME_RANK_STEM, NAME_RANK_UNINSTALL, SOURCE_INSTALLED, SOURCE_RUNNING,
         SOURCE_SHORTCUT,
     };
+    use base64::Engine as _;
+    use std::collections::HashMap;
     use std::ffi::c_void;
     use std::path::{Path, PathBuf};
+    use std::sync::{Mutex, OnceLock};
     use windows::core::{Interface, PCWSTR, PWSTR};
     use windows::Win32::Foundation::{ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
-    use windows::Win32::Storage::FileSystem::WIN32_FIND_DATAW;
+    use windows::Win32::Graphics::Gdi::{
+        DeleteObject, GetDC, GetDIBits, GetObjectW, ReleaseDC, BITMAP, BITMAPINFO,
+        BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HGDIOBJ,
+    };
+    use windows::Win32::Storage::FileSystem::{FILE_FLAGS_AND_ATTRIBUTES, WIN32_FIND_DATAW};
     use windows::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IPersistFile,
         CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, STGM_READ,
@@ -557,9 +730,10 @@ mod platform {
         HKEY_LOCAL_MACHINE, KEY_READ, REG_DWORD, REG_EXPAND_SZ, REG_SZ, REG_VALUE_TYPE,
     };
     use windows::Win32::UI::Shell::{
-        FOLDERID_CommonPrograms, FOLDERID_Programs, IShellLinkW, SHGetKnownFolderPath, ShellLink,
-        KF_FLAG_DEFAULT,
+        FOLDERID_CommonPrograms, FOLDERID_Programs, IShellLinkW, SHGetFileInfoW,
+        SHGetKnownFolderPath, ShellLink, KF_FLAG_DEFAULT, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON,
     };
+    use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, HICON, ICONINFO};
 
     struct RegKey(HKEY);
 
@@ -966,13 +1140,147 @@ mod platform {
         }
     }
 
+    static ICON_CACHE: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
+
+    fn icon_cache() -> &'static Mutex<HashMap<String, Option<String>>> {
+        ICON_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    pub(super) fn icon_for_path(path: &str) -> Option<String> {
+        if let Ok(cache) = icon_cache().lock() {
+            if let Some(cached) = cache.get(path) {
+                return cached.clone();
+            }
+        }
+        let icon = extract_icon_data_url(path);
+        if let Ok(mut cache) = icon_cache().lock() {
+            cache.insert(path.to_string(), icon.clone());
+        }
+        icon
+    }
+
+    fn extract_icon_data_url(path: &str) -> Option<String> {
+        let wide = to_wide(path);
+        let mut info = SHFILEINFOW::default();
+        // SAFETY: wide is null-terminated and info is a live out struct.
+        let result = unsafe {
+            SHGetFileInfoW(
+                PCWSTR(wide.as_ptr()),
+                FILE_FLAGS_AND_ATTRIBUTES(0),
+                Some(&mut info),
+                std::mem::size_of::<SHFILEINFOW>() as u32,
+                SHGFI_ICON | SHGFI_LARGEICON,
+            )
+        };
+        if result == 0 || info.hIcon.is_invalid() {
+            return None;
+        }
+        let icon = hicon_to_png_data_url(info.hIcon);
+        // SAFETY: info.hIcon was returned by SHGetFileInfoW and is destroyed once.
+        let _ = unsafe { DestroyIcon(info.hIcon) };
+        icon
+    }
+
+    fn hicon_to_png_data_url(hicon: HICON) -> Option<String> {
+        let mut info = ICONINFO::default();
+        // SAFETY: hicon is a live icon handle.
+        unsafe { GetIconInfo(hicon, &mut info) }.ok()?;
+        let color = info.hbmColor;
+        let mask = info.hbmMask;
+        let result = (|| {
+            if color.is_invalid() {
+                return None;
+            }
+            let mut bitmap = BITMAP::default();
+            // SAFETY: color is a valid bitmap handle and bitmap is writable.
+            let got = unsafe {
+                GetObjectW(
+                    HGDIOBJ(color.0),
+                    std::mem::size_of::<BITMAP>() as i32,
+                    Some(&mut bitmap as *mut BITMAP as *mut c_void),
+                )
+            };
+            if got == 0 || bitmap.bmWidth <= 0 || bitmap.bmHeight <= 0 {
+                return None;
+            }
+            let width = bitmap.bmWidth;
+            let height = bitmap.bmHeight;
+            if width > 256 || height > 256 {
+                return None;
+            }
+            let mut bmi = BITMAPINFO::default();
+            bmi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+            bmi.bmiHeader.biWidth = width;
+            bmi.bmiHeader.biHeight = -height;
+            bmi.bmiHeader.biPlanes = 1;
+            bmi.bmiHeader.biBitCount = 32;
+            bmi.bmiHeader.biCompression = BI_RGB.0;
+            let mut pixels = vec![0u8; (width * height * 4) as usize];
+            // SAFETY: a screen DC is valid for GetDIBits and released below.
+            let hdc = unsafe { GetDC(None) };
+            if hdc.is_invalid() {
+                return None;
+            }
+            // SAFETY: pixels is sized for width * height 32-bit pixels.
+            let lines = unsafe {
+                GetDIBits(
+                    hdc,
+                    color,
+                    0,
+                    height as u32,
+                    Some(pixels.as_mut_ptr() as *mut c_void),
+                    &mut bmi,
+                    DIB_RGB_COLORS,
+                )
+            };
+            // SAFETY: hdc came from GetDC(None).
+            unsafe { ReleaseDC(None, hdc) };
+            if lines == 0 {
+                return None;
+            }
+            // Some older icons carry no alpha channel in the colour bitmap.
+            if pixels.as_chunks::<4>().0.iter().all(|pixel| pixel[3] == 0) {
+                for pixel in pixels.as_chunks_mut::<4>().0 {
+                    pixel[3] = 255;
+                }
+            }
+            let mut png_bytes = Vec::new();
+            let mut encoder = png::Encoder::new(&mut png_bytes, width as u32, height as u32);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().ok()?;
+            writer.write_image_data(&pixels).ok()?;
+            writer.finish().ok()?;
+            Some(format!(
+                "data:image/png;base64,{}",
+                base64::engine::general_purpose::STANDARD.encode(&png_bytes)
+            ))
+        })();
+        // SAFETY: GetIconInfo allocates both bitmaps; they are deleted once.
+        unsafe {
+            if !color.is_invalid() {
+                let _ = DeleteObject(HGDIOBJ(color.0));
+            }
+            if !mask.is_invalid() {
+                let _ = DeleteObject(HGDIOBJ(mask.0));
+            }
+        }
+        result
+    }
+
     pub fn app_candidates() -> Result<Vec<AppCandidate>, String> {
         let mut seeds = Vec::new();
         collect_running(&mut seeds)?;
         collect_uninstall_entries(&mut seeds);
         collect_app_paths(&mut seeds);
         collect_shortcuts(&mut seeds);
-        Ok(merge_app_seeds(seeds))
+        let mut candidates = merge_app_seeds(seeds);
+        for candidate in &mut candidates {
+            if let Some(path) = candidate.path.as_deref() {
+                candidate.icon = icon_for_path(path);
+            }
+        }
+        Ok(candidates)
     }
 
     pub fn website_candidates(
@@ -984,7 +1292,8 @@ mod platform {
             super::collect_chrome_bookmarks(&mut bookmarks);
             super::collect_firefox_bookmarks(&mut bookmarks);
         }
-        merge_website_entries(existing_domains, &bookmarks)
+        let open_tabs = super::collect_open_tabs();
+        merge_website_entries(existing_domains, &bookmarks, &open_tabs)
     }
 }
 
@@ -1006,16 +1315,17 @@ pub fn website_candidates(
         collect_chrome_bookmarks(&mut bookmarks);
         collect_firefox_bookmarks(&mut bookmarks);
     }
-    merge_website_entries(existing_domains, &bookmarks)
+    let open_tabs = collect_open_tabs();
+    merge_website_entries(existing_domains, &bookmarks, &open_tabs)
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
         bookmark_domain, merge_app_seeds, merge_website_entries, parse_chrome_bookmarks,
-        parse_executable_from_icon, AppSeed, NAME_RANK_SHORTCUT, NAME_RANK_UNINSTALL,
-        SOURCE_ACTIVITY, SOURCE_BOOKMARK, SOURCE_INSTALLED, SOURCE_RUNNING, SOURCE_SHORTCUT,
-        SOURCE_SUGGESTED,
+        parse_executable_from_icon, parse_stored_open_tabs, AppSeed, OpenTab, NAME_RANK_SHORTCUT,
+        NAME_RANK_UNINSTALL, SOURCE_ACTIVITY, SOURCE_BOOKMARK, SOURCE_INSTALLED, SOURCE_RUNNING,
+        SOURCE_SHORTCUT, SOURCE_TAB,
     };
 
     #[test]
@@ -1097,6 +1407,7 @@ mod tests {
         let candidates = merge_website_entries(
             &["https://GitHub.com/docs".into(), "bad domain".into()],
             &bookmarks,
+            &[],
         );
         let github = candidates
             .iter()
@@ -1110,18 +1421,91 @@ mod tests {
             .unwrap();
         assert_eq!(example.source, SOURCE_BOOKMARK);
         assert_eq!(example.title.as_deref(), Some("Example Net"));
-        assert!(candidates
-            .iter()
-            .any(|candidate| candidate.source == SOURCE_SUGGESTED));
     }
 
     #[test]
-    fn suggests_common_websites_without_opt_in() {
-        let candidates = super::website_candidates(false, &[]);
-        assert!(candidates.len() >= 20);
+    fn offers_no_static_suggested_websites() {
+        let candidates = merge_website_entries(&[], &[], &[]);
+        assert!(candidates.is_empty());
+    }
+
+    #[test]
+    fn merges_open_tabs_with_icons_and_active_first() {
+        let icon = "data:image/png;base64,AAAA".to_string();
+        let open_tabs = vec![
+            OpenTab {
+                url: "https://alpha.example/page".into(),
+                title: Some("Alpha".into()),
+                icon: None,
+                active: false,
+            },
+            OpenTab {
+                url: "https://www.Example.org/a".into(),
+                title: Some("Inactive example".into()),
+                icon: None,
+                active: false,
+            },
+            OpenTab {
+                url: "https://example.org/b".into(),
+                title: Some("Active example".into()),
+                icon: Some(icon.clone()),
+                active: true,
+            },
+        ];
+        let bookmarks = vec![(
+            "https://example.org/bookmark".to_string(),
+            "Bookmark title".to_string(),
+        )];
+        let candidates = merge_website_entries(&[], &bookmarks, &open_tabs);
+        let tabs: Vec<_> = candidates
+            .iter()
+            .filter(|candidate| candidate.source == SOURCE_TAB)
+            .collect();
+        assert_eq!(tabs.len(), 2);
+        assert_eq!(tabs[0].domain, "example.org");
+        assert!(tabs[0].active);
+        assert_eq!(tabs[0].title.as_deref(), Some("Active example"));
+        assert_eq!(tabs[0].icon.as_deref(), Some(icon.as_str()));
+        assert_eq!(tabs[1].domain, "alpha.example");
+        assert!(!tabs[1].active);
         assert!(candidates
             .iter()
-            .all(|candidate| candidate.source == SOURCE_SUGGESTED));
+            .filter(|candidate| candidate.domain == "example.org")
+            .all(|candidate| candidate.icon.is_some()));
+    }
+
+    #[test]
+    fn parses_fresh_open_tab_reports_and_drops_stale_or_invalid_tabs() {
+        let contents = r#"{
+            "reported_at": 1000,
+            "tabs": [
+                {
+                    "url": "https://example.com/",
+                    "title": " Example ",
+                    "active": true,
+                    "icon": "data:image/png;base64,AAAA"
+                },
+                {"url": "file:///secret", "title": "Bad"},
+                {"url": "https://not-icon.example/", "icon": "javascript:alert(1)"}
+            ]
+        }"#;
+        let tabs = parse_stored_open_tabs(contents, 1100);
+        assert_eq!(tabs.len(), 2);
+        assert_eq!(tabs[0].url, "https://example.com/");
+        assert_eq!(tabs[0].title.as_deref(), Some("Example"));
+        assert_eq!(tabs[0].icon.as_deref(), Some("data:image/png;base64,AAAA"));
+        assert!(tabs[0].active);
+        assert_eq!(tabs[1].icon, None);
+        assert!(parse_stored_open_tabs(contents, 2000).is_empty());
+        assert!(parse_stored_open_tabs(contents, 1121).is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn extracts_png_icon_for_an_executable() {
+        let exe = std::env::current_exe().expect("test executable path");
+        let icon = super::platform::icon_for_path(&exe.to_string_lossy()).expect("icon data URL");
+        assert!(icon.starts_with("data:image/png;base64,"));
     }
 
     #[cfg(windows)]

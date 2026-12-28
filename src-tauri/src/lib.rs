@@ -682,9 +682,9 @@ async fn get_app_candidates() -> Result<Vec<discovery::AppCandidate>, String> {
         .map_err(|error| format!("Could not load application suggestions: {error}"))?
 }
 
-/// Website suggestions: domains already used by activities, optional
-/// read-only browser bookmarks (only when `include_bookmarks` is true), and
-/// a small bundled common-domain list.
+/// Website suggestions: currently open browser tabs reported through the
+/// native messaging host, domains already used by activities, and optional
+/// read-only browser bookmarks (only when `include_bookmarks` is true).
 #[tauri::command]
 async fn get_website_candidates(
     app: AppHandle,

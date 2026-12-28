@@ -7,7 +7,9 @@
     "nativeMessaging",
     "declarativeNetRequest",
     "storage",
-    "alarms"
+    "alarms",
+    "tabs",
+    "favicon"
   ],
   "background": {
     "service_worker": "service-worker.js",

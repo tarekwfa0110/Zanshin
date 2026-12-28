@@ -27,7 +27,8 @@ test("the Firefox manifest uses an event page with a fixed add-on ID", () => {
   assert.equal(manifest.minimum_chrome_version, undefined);
   assert.equal(manifest.browser_specific_settings.gecko.id, "zanshin-focus-guard@zanshin.local");
   assert.equal(manifest.browser_specific_settings.gecko.strict_min_version, "113.0");
-  for (const permission of ["nativeMessaging", "declarativeNetRequest", "storage", "alarms"]) {
+  for (const permission of ["nativeMessaging", "declarativeNetRequest", "storage", "alarms", "tabs"]) {
     assert.ok(manifest.permissions.includes(permission), permission);
   }
+  assert.equal(manifest.permissions.includes("favicon"), false);
 });

@@ -34,6 +34,8 @@ fs2 = "0.4.3"
 
 [target.'cfg(windows)'.dependencies]
 rusqlite = { version = "0.44", features = ["bundled"] }
+base64 = "0.22"
+png = "0.18"
 windows = { version = "0.61", features = [
   "Win32_Foundation",
   "Win32_Graphics_Dwm",
