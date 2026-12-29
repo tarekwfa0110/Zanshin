@@ -135,7 +135,9 @@ Display names are upgraded from running/installed metadata while the primary
 source group follows Running > Installed > Shortcut; protected processes are
 filtered out so the picker never suggests something enforcement cannot close.
 Developer tooling (Python tools, Windows SDK/Kits, Visual Studio/MSBuild,
-debuggers) is hidden from suggestions, and display names drop `.exe` suffixes.
+Node/Bun/Git runtimes, debuggers), Windows system utilities, and
+installer/uninstaller helpers are hidden from suggestions; display names drop
+`.exe` suffixes and broken/non-executable shortcut targets are skipped.
 App icons are extracted from each executable with `SHGetFileInfoW`, converted
 to 32-bit RGBA, PNG-encoded, cached in memory, and returned as data URLs.
 Later: Store apps via `Windows.Management.Deployment.PackageManager` (WinRT)
@@ -154,8 +156,10 @@ if needed.
    `moz_places` domains only, via bundled SQLite).
 Chromium icons use the local `_favicon` cache returned as data URLs (with a
 per-icon timeout and origin fallback); Firefox icons use the data URIs exposed
-by `tab.favIconUrl`. Tabs without an icon fall back to a letter badge, and the
-desktop app never fetches remote favicons. The
+by `tab.favIconUrl`. Websites without an open-tab icon fall back to a local
+Chromium `Favicons` cache lookup for the domains already shown (copy-then-read,
+no page URLs exposed), then a letter badge. The desktop app never fetches
+remote favicons. The
 static suggested-site list was removed. Bookmarks are only read after the user ticks the opt-in checkbox;
 the picker groups suggestions by source (Open tabs > Used in your activities >
 Browser bookmarks) with icons and supports search and free-text entry.

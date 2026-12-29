@@ -25,15 +25,17 @@ const NAME_RANK_APP_PATHS_DESCRIPTION: u8 = 15;
 const NAME_RANK_SHORTCUT: u8 = 20;
 const NAME_RANK_UNINSTALL: u8 = 30;
 
-/// Developer runtimes, SDKs, and IDE tooling are hidden from the picker.
-/// Users can still type an executable manually if they need to allow one.
+/// Developer runtimes, SDKs, Windows system utilities, and installer helpers
+/// are hidden from the picker. Users can still type an executable manually.
 const EXCLUDED_DEVELOPER_EXE_STEMS: &[&str] = &[
+    // Visual Studio, MSBuild, Windows SDK, debuggers.
     "devenv",
     "vsixinstaller",
     "vswhere",
     "msbuild",
     "vctip",
     "perfwatson2",
+    "winsdksetup",
     "windbg",
     "windbgx",
     "cdb",
@@ -41,11 +43,98 @@ const EXCLUDED_DEVELOPER_EXE_STEMS: &[&str] = &[
     "signtool",
     "gflags",
     "umdh",
+    "appverif",
+    "nvfvsdksvc_x64",
+    // Runtimes, shells, and developer tools.
+    "bun",
+    "deno",
+    "node",
+    "nvim",
+    "vim",
+    "ollama",
+    "ollama app",
+    "git",
+    "git-bash",
+    "git-cmd",
+    "git-gui",
+    "gitk",
+    "cargo",
+    "rustc",
+    "rustup",
+    "go",
+    "java",
+    "javac",
+    "mvn",
+    "gradle",
+    "dotnet",
+    "php",
+    "ruby",
+    "perl",
+    "composer",
+    "yarn",
+    "pnpm",
+    "npm",
+    "npx",
+    "tsc",
+    "vite",
+    "docker",
+    "powershell_ise",
+    "cmd",
 ];
-const EXCLUDED_DEVELOPER_PATH_MARKERS: &[&str] = &[
+const EXCLUDED_SYSTEM_EXE_STEMS: &[&str] = &[
+    "iediag",
+    "iediagcmd",
+    "iexplore",
+    "unins000",
+    "updater",
+    "ms-teamsupdate",
+    "systemsettings",
+    "mspaint",
+    "notepad",
+    "snippingtool",
+    "wt",
+    "winget",
+    "wsl",
+    "wslg",
+    "shellmcpservers.packaging",
+    "windowspackagemanagerserver",
+    "store",
+    "gethelp",
+    "wab",
+    "wabmig",
+    "mplayer2",
+    "wmplayer",
+    "tabtip",
+    "xboxpcappadminserver",
+    "xboxpcappce",
+];
+const EXCLUDED_PATH_MARKERS: &[&str] = &[
     r"\microsoft visual studio\",
     r"\windows kits\",
     r"\windows sdk\",
+    r"\frameviewsdk\",
+    r"\programdata\package cache\",
+    r"\windows\system32\",
+    r"\windows\syswow64\",
+    r"\windows\systemapps\",
+    r"\windows\immersivecontrolpanel\",
+    r"\windows\installer\",
+    r"\windows\servicing\",
+    r"\windows\winsxs\",
+    r"\windows\regedit.exe",
+    r"\common files\microsoft shared\ink\",
+    r"\program files\windows mail\",
+    r"\program files (x86)\windows media player\",
+    r"\program files\git\",
+    r"\program files\nodejs\",
+    r"\program files\neovim\",
+    r"\program files\wsl\",
+];
+const EXCLUDED_DISPLAY_NAME_PREFIXES: &[&str] = &[
+    "uninstall ",
+    "windows software development kit",
+    "microsoft visual c++",
+    "diagnostics utility for internet explorer",
 ];
 
 const OPEN_TABS_MAX_AGE_SECS: u64 = 120;
@@ -188,17 +277,32 @@ fn is_python_install_path(path_lower: &str) -> bool {
     })
 }
 
-fn is_excluded_developer_tool(exe: &str, path: Option<&str>) -> bool {
+fn is_excluded_developer_tool(exe: &str, path: Option<&str>, name: Option<&str>) -> bool {
     let lower = exe.trim().to_ascii_lowercase();
     let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
-    if EXCLUDED_DEVELOPER_EXE_STEMS.contains(&stem) || is_python_tool_stem(stem) {
+    if EXCLUDED_DEVELOPER_EXE_STEMS.contains(&stem)
+        || EXCLUDED_SYSTEM_EXE_STEMS.contains(&stem)
+        || is_python_tool_stem(stem)
+        || stem.starts_with("vcredist")
+        || stem.starts_with("vc_redist")
+        || stem.starts_with("uninstall")
+    {
         return true;
+    }
+    if let Some(name) = name {
+        let lower_name = name.trim().to_ascii_lowercase();
+        if EXCLUDED_DISPLAY_NAME_PREFIXES
+            .iter()
+            .any(|prefix| lower_name.starts_with(prefix))
+        {
+            return true;
+        }
     }
     let Some(path) = path else {
         return false;
     };
     let normalized = path.replace('/', "\\").to_ascii_lowercase();
-    EXCLUDED_DEVELOPER_PATH_MARKERS
+    EXCLUDED_PATH_MARKERS
         .iter()
         .any(|marker| normalized.contains(marker))
         || is_python_install_path(&normalized)
@@ -228,7 +332,7 @@ fn canonical_exe(name: &str) -> Option<String> {
 fn merge_app_seeds(seeds: Vec<AppSeed>) -> Vec<AppCandidate> {
     let mut merged: HashMap<String, AppEntry> = HashMap::new();
     for seed in seeds {
-        if is_excluded_developer_tool(&seed.exe, seed.path.as_deref()) {
+        if is_excluded_developer_tool(&seed.exe, seed.path.as_deref(), seed.name.as_deref()) {
             continue;
         }
         let Some(exe) = canonical_exe(&seed.exe) else {
@@ -346,7 +450,8 @@ fn parse_executable_from_icon(value: &str) -> Option<String> {
     if path.is_empty() || !path.to_ascii_lowercase().ends_with(".exe") {
         return None;
     }
-    Some(path.to_string())
+    // Win32 shell APIs can reject forward slashes in registry paths.
+    Some(path.replace('/', "\\"))
 }
 
 fn comparable_name(value: &str) -> String {
@@ -804,20 +909,23 @@ fn merge_website_entries(
 mod platform {
     use super::{
         canonical_exe, default_app_name, expand_env_vars, find_exe_in_install_location,
-        merge_app_seeds, merge_website_entries, parse_executable_from_icon, AppCandidate, AppSeed,
-        WebsiteCandidate, NAME_RANK_APP_PATHS_DESCRIPTION, NAME_RANK_RUNNING_DESCRIPTION,
-        NAME_RANK_SHORTCUT, NAME_RANK_STEM, NAME_RANK_UNINSTALL, SOURCE_INSTALLED, SOURCE_RUNNING,
-        SOURCE_SHORTCUT,
+        merge_app_seeds, merge_website_entries, parse_executable_from_icon, strip_www,
+        AppCandidate, AppSeed, WebsiteCandidate, MAX_TAB_ICON_BYTES,
+        NAME_RANK_APP_PATHS_DESCRIPTION, NAME_RANK_RUNNING_DESCRIPTION, NAME_RANK_SHORTCUT,
+        NAME_RANK_STEM, NAME_RANK_UNINSTALL, SOURCE_INSTALLED, SOURCE_RUNNING, SOURCE_SHORTCUT,
     };
     use base64::Engine as _;
+    use rusqlite::{params, Connection, OpenFlags};
     use std::collections::HashMap;
     use std::ffi::c_void;
+    use std::fs;
     use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Mutex, OnceLock};
     use windows::core::{Interface, PCWSTR, PWSTR};
     use windows::Win32::Foundation::{ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
     use windows::Win32::Graphics::Gdi::{
-        DeleteObject, GetDC, GetDIBits, GetObjectW, ReleaseDC, BITMAP, BITMAPINFO,
+        CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetObjectW, BITMAP, BITMAPINFO,
         BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HGDIOBJ,
     };
     use windows::Win32::Storage::FileSystem::{FILE_FLAGS_AND_ATTRIBUTES, WIN32_FIND_DATAW};
@@ -830,8 +938,9 @@ mod platform {
         HKEY_LOCAL_MACHINE, KEY_READ, REG_DWORD, REG_EXPAND_SZ, REG_SZ, REG_VALUE_TYPE,
     };
     use windows::Win32::UI::Shell::{
-        FOLDERID_CommonPrograms, FOLDERID_Programs, IShellLinkW, SHGetFileInfoW,
-        SHGetKnownFolderPath, ShellLink, KF_FLAG_DEFAULT, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON,
+        ExtractIconExW, FOLDERID_CommonPrograms, FOLDERID_Programs, IShellLinkW, SHGetFileInfoW,
+        SHGetKnownFolderPath, ShellLink, KF_FLAG_DEFAULT, SHFILEINFOW, SHGFI_FLAGS, SHGFI_ICON,
+        SHGFI_LARGEICON, SHGFI_SMALLICON,
     };
     use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, HICON, ICONINFO};
 
@@ -1219,7 +1328,15 @@ mod platform {
             let Some(target) = resolve_shortcut(&link, &persist, &shortcut) else {
                 continue;
             };
-            let Some(exe) = Path::new(&target)
+            let target_path = Path::new(&target);
+            if !target_path.is_file()
+                || !target_path
+                    .extension()
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("exe"))
+            {
+                continue;
+            }
+            let Some(exe) = target_path
                 .file_name()
                 .and_then(|file_name| canonical_exe(&file_name.to_string_lossy()))
             else {
@@ -1240,6 +1357,134 @@ mod platform {
         }
     }
 
+    /// Resolves favicons for domains already shown in the picker from the
+    /// local Chromium favicon cache. Only icons for the requested domains are
+    /// read; no page URLs or history entries are returned or stored.
+    fn chromium_cached_icons(domains: &[String]) -> HashMap<String, String> {
+        static COPY_COUNTER: AtomicU64 = AtomicU64::new(0);
+        let mut found = HashMap::new();
+        let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+        let roaming = std::env::var_os("APPDATA").map(PathBuf::from);
+        let mut user_data_roots = Vec::new();
+        if let Some(local) = local {
+            user_data_roots.push(local.join(r"BraveSoftware\Brave-Browser\User Data"));
+            user_data_roots.push(local.join(r"Microsoft\Edge\User Data"));
+            user_data_roots.push(local.join(r"Google\Chrome\User Data"));
+            user_data_roots.push(local.join(r"Chromium\User Data"));
+        }
+        if let Some(roaming) = roaming {
+            user_data_roots.push(roaming.join(r"Opera Software\Opera Stable"));
+        }
+
+        for root in user_data_roots {
+            if found.len() == domains.len() {
+                break;
+            }
+            let mut profiles = vec![root.clone()];
+            if let Ok(entries) = fs::read_dir(&root) {
+                for entry in entries.flatten().take(64) {
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    if name == "Default" || name.starts_with("Profile ") {
+                        profiles.push(entry.path());
+                    }
+                }
+            }
+            for profile in profiles {
+                if found.len() == domains.len() {
+                    break;
+                }
+                let source = profile.join("Favicons");
+                let Ok(metadata) = fs::metadata(&source) else {
+                    continue;
+                };
+                if !metadata.is_file() || metadata.len() > 128 * 1024 * 1024 {
+                    continue;
+                }
+                let counter = COPY_COUNTER.fetch_add(1, Ordering::Relaxed);
+                let copy = std::env::temp_dir().join(format!(
+                    "zanshin-favicons-{}-{counter}.sqlite",
+                    std::process::id()
+                ));
+                if fs::copy(&source, &copy).is_err() {
+                    continue;
+                }
+                let wal_source = PathBuf::from(format!("{}-wal", source.to_string_lossy()));
+                let wal_copy = PathBuf::from(format!("{}-wal", copy.to_string_lossy()));
+                if wal_source.is_file() {
+                    let _ = fs::copy(&wal_source, &wal_copy);
+                }
+
+                let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+                if let Ok(connection) = Connection::open_with_flags(&copy, flags) {
+                    let query = "SELECT b.image_data \
+                                 FROM icon_mapping m \
+                                 JOIN favicon_bitmaps b ON b.icon_id = m.icon_id \
+                                 WHERE m.page_url LIKE ?1 OR m.page_url LIKE ?2 \
+                                    OR m.page_url LIKE ?3 OR m.page_url LIKE ?4 \
+                                 ORDER BY b.width DESC, b.last_updated DESC \
+                                 LIMIT 8";
+                    if let Ok(mut statement) = connection.prepare(query) {
+                        for domain in domains {
+                            if found.contains_key(domain) {
+                                continue;
+                            }
+                            let bare = strip_www(domain.clone());
+                            let hosts = if bare == *domain {
+                                vec![domain.as_str()]
+                            } else {
+                                vec![domain.as_str(), bare.as_str()]
+                            };
+                            'hosts: for host in hosts {
+                                let patterns = (
+                                    format!("https://{host}/%"),
+                                    format!("http://{host}/%"),
+                                    format!("https://{host}"),
+                                    format!("http://{host}"),
+                                );
+                                let rows = statement.query_map(
+                                    params![patterns.0, patterns.1, patterns.2, patterns.3,],
+                                    |row| row.get::<_, Vec<u8>>(0),
+                                );
+                                let Ok(rows) = rows else {
+                                    continue;
+                                };
+                                for bytes in rows.flatten() {
+                                    if let Some(data_url) = favicon_data_url(&bytes) {
+                                        found.insert(domain.clone(), data_url);
+                                        break 'hosts;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let _ = fs::remove_file(&copy);
+                let _ = fs::remove_file(&wal_copy);
+            }
+        }
+        found
+    }
+
+    pub(super) fn favicon_data_url(bytes: &[u8]) -> Option<String> {
+        const PNG: &[u8] = &[137, 80, 78, 71, 13, 10, 26, 10];
+        const ICO: &[u8] = &[0, 0, 1, 0];
+        let mime = if bytes.starts_with(PNG) {
+            "image/png"
+        } else if bytes.starts_with(ICO) {
+            "image/x-icon"
+        } else {
+            return None;
+        };
+        if bytes.len() > 11_000 {
+            return None;
+        }
+        let data_url = format!(
+            "data:{mime};base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(bytes)
+        );
+        (data_url.len() <= MAX_TAB_ICON_BYTES).then_some(data_url)
+    }
+
     static ICON_CACHE: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
 
     fn icon_cache() -> &'static Mutex<HashMap<String, Option<String>>> {
@@ -1253,14 +1498,16 @@ mod platform {
             }
         }
         let icon = extract_icon_data_url(path);
-        if let Ok(mut cache) = icon_cache().lock() {
-            cache.insert(path.to_string(), icon.clone());
+        // Do not cache transient failures: a later picker refresh can retry.
+        if icon.is_some() {
+            if let Ok(mut cache) = icon_cache().lock() {
+                cache.insert(path.to_string(), icon.clone());
+            }
         }
         icon
     }
 
-    fn extract_icon_data_url(path: &str) -> Option<String> {
-        let wide = to_wide(path);
+    fn shell_icon(wide: &[u16], flags: SHGFI_FLAGS) -> Option<HICON> {
         let mut info = SHFILEINFOW::default();
         // SAFETY: wide is null-terminated and info is a live out struct.
         let result = unsafe {
@@ -1269,15 +1516,50 @@ mod platform {
                 FILE_FLAGS_AND_ATTRIBUTES(0),
                 Some(&mut info),
                 std::mem::size_of::<SHFILEINFOW>() as u32,
-                SHGFI_ICON | SHGFI_LARGEICON,
+                flags,
             )
         };
-        if result == 0 || info.hIcon.is_invalid() {
+        (result != 0 && !info.hIcon.is_invalid()).then_some(info.hIcon)
+    }
+
+    fn executable_icon(wide: &[u16]) -> Option<HICON> {
+        let mut large = HICON::default();
+        let mut small = HICON::default();
+        // SAFETY: wide is null-terminated and both out handles are live.
+        let count = unsafe {
+            ExtractIconExW(
+                PCWSTR(wide.as_ptr()),
+                0,
+                Some(&mut large),
+                Some(&mut small),
+                1,
+            )
+        };
+        if count == 0 {
             return None;
         }
-        let icon = hicon_to_png_data_url(info.hIcon);
-        // SAFETY: info.hIcon was returned by SHGetFileInfoW and is destroyed once.
-        let _ = unsafe { DestroyIcon(info.hIcon) };
+        let chosen = if !large.is_invalid() {
+            if !small.is_invalid() {
+                // SAFETY: both handles were allocated by ExtractIconExW.
+                let _ = unsafe { DestroyIcon(small) };
+            }
+            large
+        } else {
+            small
+        };
+        (!chosen.is_invalid()).then_some(chosen)
+    }
+
+    fn extract_icon_data_url(path: &str) -> Option<String> {
+        let _com = ComGuard::new();
+        let wide = to_wide(&path.replace('/', "\\"));
+        let hicon = shell_icon(&wide, SHGFI_ICON | SHGFI_LARGEICON)
+            .or_else(|| shell_icon(&wide, SHGFI_ICON | SHGFI_SMALLICON))
+            .or_else(|| executable_icon(&wide));
+        let icon_handle = hicon?;
+        let icon = hicon_to_png_data_url(icon_handle);
+        // SAFETY: icon_handle was returned by SHGetFileInfoW or ExtractIconExW.
+        let _ = unsafe { DestroyIcon(icon_handle) };
         icon
     }
 
@@ -1316,8 +1598,8 @@ mod platform {
             bmi.bmiHeader.biBitCount = 32;
             bmi.bmiHeader.biCompression = BI_RGB.0;
             let mut pixels = vec![0u8; (width * height * 4) as usize];
-            // SAFETY: a screen DC is valid for GetDIBits and released below.
-            let hdc = unsafe { GetDC(None) };
+            // SAFETY: a memory DC is valid for GetDIBits and deleted below.
+            let hdc = unsafe { CreateCompatibleDC(None) };
             if hdc.is_invalid() {
                 return None;
             }
@@ -1333,8 +1615,8 @@ mod platform {
                     DIB_RGB_COLORS,
                 )
             };
-            // SAFETY: hdc came from GetDC(None).
-            unsafe { ReleaseDC(None, hdc) };
+            // SAFETY: hdc came from CreateCompatibleDC(None).
+            let _ = unsafe { DeleteDC(hdc) };
             if lines == 0 {
                 return None;
             }
@@ -1392,8 +1674,8 @@ mod platform {
         bmi.bmiHeader.biBitCount = 1;
         bmi.bmiHeader.biCompression = BI_RGB.0;
         let mut bits = vec![0u8; stride as usize * height as usize];
-        // SAFETY: a screen DC is valid for GetDIBits and released below.
-        let hdc = unsafe { GetDC(None) };
+        // SAFETY: a memory DC is valid for GetDIBits and deleted below.
+        let hdc = unsafe { CreateCompatibleDC(None) };
         if hdc.is_invalid() {
             return None;
         }
@@ -1409,8 +1691,8 @@ mod platform {
                 DIB_RGB_COLORS,
             )
         };
-        // SAFETY: hdc came from GetDC(None).
-        unsafe { ReleaseDC(None, hdc) };
+        // SAFETY: hdc came from CreateCompatibleDC(None).
+        let _ = unsafe { DeleteDC(hdc) };
         if lines == 0 {
             return None;
         }
@@ -1457,7 +1739,21 @@ mod platform {
             super::collect_firefox_bookmarks(&mut bookmarks);
         }
         let open_tabs = super::collect_open_tabs();
-        merge_website_entries(existing_domains, &bookmarks, &open_tabs)
+        let mut candidates = merge_website_entries(existing_domains, &bookmarks, &open_tabs);
+        let missing: Vec<String> = candidates
+            .iter()
+            .filter(|candidate| candidate.icon.is_none())
+            .map(|candidate| candidate.domain.clone())
+            .collect();
+        if !missing.is_empty() {
+            let cached = chromium_cached_icons(&missing);
+            for candidate in &mut candidates {
+                if candidate.icon.is_none() {
+                    candidate.icon = cached.get(&candidate.domain).cloned();
+                }
+            }
+        }
+        candidates
     }
 }
 
@@ -1501,6 +1797,10 @@ mod tests {
         assert_eq!(
             parse_executable_from_icon(r"C:\Apps\Tool.exe, 12").as_deref(),
             Some(r"C:\Apps\Tool.exe")
+        );
+        assert_eq!(
+            parse_executable_from_icon("C:/Riot Games/Valorant/live/VALORANT.exe").as_deref(),
+            Some(r"C:\Riot Games\Valorant\live\VALORANT.exe")
         );
         assert_eq!(parse_executable_from_icon(r"C:\Apps\Icon.ico"), None);
         assert_eq!(parse_executable_from_icon(""), None);
@@ -1555,7 +1855,7 @@ mod tests {
     }
 
     #[test]
-    fn cleans_app_names_and_hides_developer_tools() {
+    fn cleans_app_names_and_hides_developer_and_system_tools() {
         let seed = |exe: &str, name: &str, path: Option<&str>| AppSeed {
             exe: exe.into(),
             name: Some(name.into()),
@@ -1588,6 +1888,34 @@ mod tests {
             ),
             seed("windbg.exe", "WinDbg", None),
             seed(
+                "winsdksetup.exe",
+                "Windows Software Development Kit - Windows 10.0.26100.6584",
+                Some(r"C:\ProgramData\Package Cache\{sdk}\winsdksetup.exe"),
+            ),
+            seed(
+                "vc_redist.x64.exe",
+                "Microsoft Visual C++ v14 Redistributable (x64)",
+                Some(r"C:\ProgramData\Package Cache\{vc}\VC_redist.x64.exe"),
+            ),
+            seed("bun.exe", "Bun", Some(r"C:\Users\me\.bun\bin\bun.exe")),
+            seed(
+                "node.exe",
+                "Node.js",
+                Some(r"C:\Program Files\nodejs\node.exe"),
+            ),
+            seed(
+                "git-bash.exe",
+                "Git Bash",
+                Some(r"C:\Program Files\Git\git-bash.exe"),
+            ),
+            seed(
+                "control.exe",
+                "Administrative Tools",
+                Some(r"C:\Windows\system32\control.exe"),
+            ),
+            seed("notepad.exe", "Notepad", None),
+            seed("unins000.exe", "Ollama version 0.40.25", None),
+            seed(
                 "Code.exe",
                 "Visual Studio Code",
                 Some(r"C:\Program Files\Microsoft VS Code\Code.exe"),
@@ -1597,6 +1925,28 @@ mod tests {
                 "Brave.exe",
                 Some(r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe"),
             ),
+            seed(
+                "spotify.exe",
+                "Spotify",
+                Some(r"C:\Users\me\AppData\Roaming\Spotify\Spotify.exe"),
+            ),
+            seed(
+                "msedge.exe",
+                "Microsoft Edge",
+                Some(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"),
+            ),
+            seed(
+                "olk.exe",
+                "Microsoft Outlook",
+                Some(
+                    r"C:\Program Files\WindowsApps\Microsoft.OutlookForWindows_1.0_x64__8wekyb3d8bbwe\olk.exe",
+                ),
+            ),
+            seed(
+                "ms-teams.exe",
+                "Microsoft Teams",
+                Some(r"C:\Program Files\WindowsApps\MSTeams_1.0_x64__8wekyb3d8bbwe\ms-teams.exe"),
+            ),
         ]);
 
         assert_eq!(
@@ -1604,7 +1954,14 @@ mod tests {
                 .iter()
                 .map(|candidate| (candidate.exe.as_str(), candidate.name.as_str()))
                 .collect::<Vec<_>>(),
-            vec![("brave.exe", "Brave"), ("code.exe", "Visual Studio Code")]
+            vec![
+                ("brave.exe", "Brave"),
+                ("msedge.exe", "Microsoft Edge"),
+                ("olk.exe", "Microsoft Outlook"),
+                ("ms-teams.exe", "Microsoft Teams"),
+                ("spotify.exe", "Spotify"),
+                ("code.exe", "Visual Studio Code"),
+            ]
         );
     }
 
@@ -1724,6 +2081,21 @@ mod tests {
         let exe = std::env::current_exe().expect("test executable path");
         let icon = super::platform::icon_for_path(&exe.to_string_lossy()).expect("icon data URL");
         assert!(icon.starts_with("data:image/png;base64,"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn encodes_cached_favicon_blobs() {
+        let png = [137, 80, 78, 71, 13, 10, 26, 10, 1, 2, 3];
+        let ico = [0, 0, 1, 0, 1, 0];
+        assert!(super::platform::favicon_data_url(&png)
+            .unwrap()
+            .starts_with("data:image/png;base64,"));
+        assert!(super::platform::favicon_data_url(&ico)
+            .unwrap()
+            .starts_with("data:image/x-icon;base64,"));
+        assert_eq!(super::platform::favicon_data_url(b"<html>"), None);
+        assert_eq!(super::platform::favicon_data_url(&[0; 12_000]), None);
     }
 
     #[cfg(windows)]
