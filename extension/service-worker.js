@@ -319,7 +319,7 @@ async function resolveTabIcon(tab) {
       }
     }
     const fallback = validIconValue(tab.favIconUrl);
-    cacheTabIcon(cacheKey, fallback);
+    if (fallback) cacheTabIcon(cacheKey, fallback);
     return fallback;
   }
   // Firefox exposes favicons as data URIs, which are sent as-is. Remote
