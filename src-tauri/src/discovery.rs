@@ -1416,11 +1416,15 @@ mod platform {
 
                 let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
                 if let Ok(connection) = Connection::open_with_flags(&copy, flags) {
+                    // Prefix range predicates use Chromium's binary
+                    // `icon_mapping_page_url_idx` index; LIKE would scan the
+                    // whole mapping table for every missing domain.
                     let query = "SELECT b.image_data \
                                  FROM icon_mapping m \
                                  JOIN favicon_bitmaps b ON b.icon_id = m.icon_id \
-                                 WHERE m.page_url LIKE ?1 OR m.page_url LIKE ?2 \
-                                    OR m.page_url LIKE ?3 OR m.page_url LIKE ?4 \
+                                 WHERE m.page_url >= ?1 AND m.page_url < ?2 \
+                                   AND length(b.image_data) BETWEEN 1 AND 11000 \
+                                 GROUP BY b.id \
                                  ORDER BY b.width DESC, b.last_updated DESC \
                                  LIMIT 8";
                     if let Ok(mut statement) = connection.prepare(query) {
@@ -1429,29 +1433,23 @@ mod platform {
                                 continue;
                             }
                             let bare = strip_www(domain.clone());
-                            let hosts = if bare == *domain {
-                                vec![domain.as_str()]
-                            } else {
-                                vec![domain.as_str(), bare.as_str()]
-                            };
+                            let hosts = vec![bare.clone(), format!("www.{bare}")];
                             'hosts: for host in hosts {
-                                let patterns = (
-                                    format!("https://{host}/%"),
-                                    format!("http://{host}/%"),
-                                    format!("https://{host}"),
-                                    format!("http://{host}"),
-                                );
-                                let rows = statement.query_map(
-                                    params![patterns.0, patterns.1, patterns.2, patterns.3,],
-                                    |row| row.get::<_, Vec<u8>>(0),
-                                );
-                                let Ok(rows) = rows else {
-                                    continue;
-                                };
-                                for bytes in rows.flatten() {
-                                    if let Some(data_url) = favicon_data_url(&bytes) {
-                                        found.insert(domain.clone(), data_url);
-                                        break 'hosts;
+                                for scheme in ["https://", "http://"] {
+                                    let lower = format!("{scheme}{host}/");
+                                    // `'0'` is the next ASCII character after `'/'`.
+                                    let upper = format!("{scheme}{host}0");
+                                    let rows = statement.query_map(params![lower, upper], |row| {
+                                        row.get::<_, Vec<u8>>(0)
+                                    });
+                                    let Ok(rows) = rows else {
+                                        continue;
+                                    };
+                                    for bytes in rows.flatten() {
+                                        if let Some(data_url) = favicon_data_url(&bytes) {
+                                            found.insert(domain.clone(), data_url);
+                                            break 'hosts;
+                                        }
                                     }
                                 }
                             }
