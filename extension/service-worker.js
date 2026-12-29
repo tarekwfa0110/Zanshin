@@ -19,6 +19,8 @@ const POLL_INTERVAL_MS = 2000;
 const TAB_REPORT_DEBOUNCE_MS = 400;
 const TAB_REPORT_INTERVAL_MS = 30000;
 const TAB_ICON_SIZE = 32;
+const TAB_ICON_TIMEOUT_MS = 4000;
+const TAB_ICON_MAX_BLOB_BYTES = 11_000;
 const TAB_ICON_CACHE_LIMIT = 256;
 const APPLIED_SESSION_KEY = "zanshinAppliedSession";
 const EXPIRY_ALARM = "zanshin-session-expiry";
@@ -263,12 +265,20 @@ function blobToDataUrl(blob) {
 }
 
 async function fetchIconDataUrl(url) {
-  const response = await fetch(url);
-  if (!response.ok) return null;
-  const blob = await response.blob();
-  if (blob.size === 0 || blob.size > 8192) return null;
-  const dataUrl = await blobToDataUrl(blob);
-  return dataUrl.length <= MAX_TAB_ICON_LENGTH ? dataUrl : null;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), TAB_ICON_TIMEOUT_MS);
+  try {
+    const response = await fetch(url, { signal: controller.signal });
+    if (!response.ok) return null;
+    const blob = await response.blob();
+    if (blob.size === 0 || blob.size > TAB_ICON_MAX_BLOB_BYTES) return null;
+    const dataUrl = await blobToDataUrl(blob);
+    return dataUrl.length <= MAX_TAB_ICON_LENGTH ? dataUrl : null;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 function validIconValue(value) {
@@ -277,25 +287,40 @@ function validIconValue(value) {
   return null;
 }
 
+function chromiumFaviconUrl(pageUrl) {
+  const iconUrl = new URL(ext.runtime.getURL("/_favicon/"));
+  iconUrl.searchParams.set("pageUrl", pageUrl);
+  iconUrl.searchParams.set("size", String(TAB_ICON_SIZE));
+  return iconUrl.href;
+}
+
+function iconLookupUrls(tabUrl) {
+  const urls = [tabUrl];
+  try {
+    const origin = new URL(tabUrl).origin;
+    if (origin !== tabUrl) urls.push(origin);
+  } catch {
+    // Keep the original URL only.
+  }
+  return urls;
+}
+
 async function resolveTabIcon(tab) {
   if (!isFirefox) {
     // Chromium's favicon API reads the browser's local icon cache, so icons
     // work offline and never load remote URLs in the desktop webview.
     const cacheKey = `chromium:${tab.url}`;
     if (tabIconCache.has(cacheKey)) return tabIconCache.get(cacheKey);
-    try {
-      const iconUrl = new URL(ext.runtime.getURL("/_favicon/"));
-      iconUrl.searchParams.set("pageUrl", tab.url);
-      iconUrl.searchParams.set("size", String(TAB_ICON_SIZE));
-      const icon = await fetchIconDataUrl(iconUrl.href);
+    for (const pageUrl of iconLookupUrls(tab.url)) {
+      const icon = await fetchIconDataUrl(chromiumFaviconUrl(pageUrl));
       if (icon) {
         cacheTabIcon(cacheKey, icon);
         return icon;
       }
-    } catch {
-      // Fall through to the tab's own favicon URL.
     }
-    return validIconValue(tab.favIconUrl);
+    const fallback = validIconValue(tab.favIconUrl);
+    cacheTabIcon(cacheKey, fallback);
+    return fallback;
   }
   // Firefox exposes favicons as data URIs, which are sent as-is. Remote
   // favicon URLs are skipped so the desktop app never fetches web content.

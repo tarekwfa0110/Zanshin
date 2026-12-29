@@ -1,4 +1,5 @@
 import type { Activity } from "./Activity";
+import { formatAppName } from "./appName.ts";
 
 export const CATEGORY_KANJI: Record<string, string> = {
   FOCUS: "専",
@@ -54,7 +55,10 @@ export function pluralize(count: number, singular: string) {
 /** Short stand-in for the prototype's note line, built from real allowlist data. */
 export function accessPreview(activity: Activity) {
   if (activity.allowed_apps.length > 0) {
-    const shown = activity.allowed_apps.slice(0, 3).join(", ");
+    const shown = activity.allowed_apps
+      .slice(0, 3)
+      .map((app) => formatAppName(app))
+      .join(", ");
     const extra = activity.allowed_apps.length - 3;
     return extra > 0 ? `${shown} +${extra} more` : shown;
   }

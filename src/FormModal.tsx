@@ -107,7 +107,6 @@ function FormModal({
       appCandidates.map((candidate) => ({
         value: candidate.exe,
         label: candidate.name,
-        detail: candidate.exe,
         source: candidate.source,
         icon: candidate.icon,
       })),

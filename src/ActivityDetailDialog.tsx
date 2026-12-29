@@ -1,6 +1,7 @@
 import { openUrl } from "@tauri-apps/plugin-opener";
 import type { RefObject } from "react";
 import type { Activity } from "./Activity";
+import { formatAppName } from "./appName";
 import Dialog from "./Dialog";
 import { categoryFor, describeActivity } from "./tatami";
 
@@ -61,7 +62,7 @@ export default function ActivityDetailDialog({
           {activity.allowed_apps.length > 0 ? (
             activity.allowed_apps.map((app) => (
               <span key={app} className="chip">
-                {app}
+                {formatAppName(app)}
               </span>
             ))
           ) : (

@@ -1,4 +1,5 @@
 import type { Activity } from "./Activity";
+import { formatAppName } from "./appName";
 import SessionControls from "./SessionControls";
 import { formatClock } from "./tatami";
 
@@ -104,7 +105,7 @@ export default function SessionView({
             {activity.allowed_apps.length > 0 ? (
               activity.allowed_apps.map((app) => (
                 <span key={app} className="chip">
-                  {app}
+                  {formatAppName(app)}
                 </span>
               ))
             ) : (

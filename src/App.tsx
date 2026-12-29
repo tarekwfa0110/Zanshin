@@ -5,6 +5,7 @@ import "./App.css";
 import "./Phase4.css";
 import type { Activity, SessionHistoryEntry } from "./Activity";
 import ActivityDetailDialog from "./ActivityDetailDialog";
+import { formatAppName } from "./appName";
 import FormModal from "./FormModal";
 import OnboardingDialog from "./OnboardingDialog";
 import PendingClosureWarnings from "./PendingClosureWarnings";
@@ -338,7 +339,11 @@ function App() {
             <b>
               {closedApps.length} {closedApps.length === 1 ? "app" : "apps"} closed — reopen them?
             </b>
-            <span>{closedApps.map((app) => app.title || app.name).join(", ")}</span>
+            <span>
+              {closedApps
+                .map((app) => app.title || formatAppName(app.name))
+                .join(", ")}
+            </span>
           </div>
           <div className="reopen-actions">
             <button type="button" className="btn btn-lg" onClick={() => void reopenClosedApps()}>

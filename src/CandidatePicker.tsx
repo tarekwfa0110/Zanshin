@@ -1,5 +1,6 @@
 import { useMemo, useRef, useState } from "react";
 import type { KeyboardEvent, ReactNode } from "react";
+import { formatAppName } from "./appName";
 
 export type PickerCandidate = {
   value: string;
@@ -49,7 +50,6 @@ function CandidateIcon({
           key={icon}
           src={icon}
           alt=""
-          loading="lazy"
           referrerPolicy="no-referrer"
           draggable={false}
           onError={(event) => {
@@ -59,6 +59,10 @@ function CandidateIcon({
       )}
     </span>
   );
+}
+
+function fallbackLabel(value: string, kind: IconKind): string {
+  return kind === "app" ? formatAppName(value) : value;
 }
 
 function matchesQuery(candidate: PickerCandidate, query: string): boolean {
@@ -101,7 +105,8 @@ export default function CandidatePicker({
   }, [candidates]);
 
   const candidateForValue = (value: string) => candidateByValue.get(value.toLowerCase());
-  const labelForValue = (value: string) => candidateForValue(value)?.label ?? value;
+  const labelForValue = (value: string) =>
+    candidateForValue(value)?.label ?? fallbackLabel(value, iconKind);
 
   const trimmedQuery = query.trim();
   const normalizedQuery = trimmedQuery.toLowerCase();

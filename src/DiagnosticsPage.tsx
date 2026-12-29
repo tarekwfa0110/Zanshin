@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type { SessionHistoryEntry } from "./Activity";
+import { formatAppName } from "./appName";
 import type { EnforcementHealth, IntegrationStatus, PendingClosure } from "./Settings";
 
 type EnforcementAction = {
@@ -89,7 +90,7 @@ export default function DiagnosticsSection() {
       </p>
       {pending.length > 0 && (
         <p className="field-note diag-pending">
-          Closing soon: {pending.map((app) => app.name).join(", ")}
+          Closing soon: {pending.map((app) => formatAppName(app.name)).join(", ")}
         </p>
       )}
       <div className="diag-grid">

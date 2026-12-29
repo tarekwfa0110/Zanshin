@@ -25,6 +25,29 @@ const NAME_RANK_APP_PATHS_DESCRIPTION: u8 = 15;
 const NAME_RANK_SHORTCUT: u8 = 20;
 const NAME_RANK_UNINSTALL: u8 = 30;
 
+/// Developer runtimes, SDKs, and IDE tooling are hidden from the picker.
+/// Users can still type an executable manually if they need to allow one.
+const EXCLUDED_DEVELOPER_EXE_STEMS: &[&str] = &[
+    "devenv",
+    "vsixinstaller",
+    "vswhere",
+    "msbuild",
+    "vctip",
+    "perfwatson2",
+    "windbg",
+    "windbgx",
+    "cdb",
+    "ntsd",
+    "signtool",
+    "gflags",
+    "umdh",
+];
+const EXCLUDED_DEVELOPER_PATH_MARKERS: &[&str] = &[
+    r"\microsoft visual studio\",
+    r"\windows kits\",
+    r"\windows sdk\",
+];
+
 const OPEN_TABS_MAX_AGE_SECS: u64 = 120;
 const OPEN_TABS_MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_TAB_URL_BYTES: usize = 4096;
@@ -119,6 +142,68 @@ fn default_app_name(exe: &str) -> String {
     }
 }
 
+fn clean_app_display_name(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let without_exe = if trimmed.to_ascii_lowercase().ends_with(".exe") {
+        trimmed[..trimmed.len() - 4].trim_end()
+    } else {
+        trimmed
+    };
+    (!without_exe.is_empty()).then(|| without_exe.to_string())
+}
+
+fn is_dotted_numeric_suffix(rest: &str) -> bool {
+    !rest.is_empty()
+        && rest
+            .chars()
+            .all(|character| character.is_ascii_digit() || character == '.')
+        && rest.chars().any(|character| character.is_ascii_digit())
+}
+
+fn is_python_tool_stem(stem: &str) -> bool {
+    if matches!(
+        stem,
+        "python" | "pythonw" | "py" | "pyw" | "pip" | "pip3" | "idle" | "idle3"
+    ) {
+        return true;
+    }
+    ["pythonw", "python", "pip", "pyw", "py", "idle3", "idle"]
+        .iter()
+        .any(|prefix| {
+            stem.strip_prefix(prefix)
+                .is_some_and(is_dotted_numeric_suffix)
+        })
+}
+
+fn is_python_install_path(path_lower: &str) -> bool {
+    path_lower.split('\\').any(|component| {
+        component == "python"
+            || component.starts_with("pythonsoftwarefoundation.")
+            || component
+                .strip_prefix("python")
+                .is_some_and(|rest| rest.starts_with(|character: char| character.is_ascii_digit()))
+    })
+}
+
+fn is_excluded_developer_tool(exe: &str, path: Option<&str>) -> bool {
+    let lower = exe.trim().to_ascii_lowercase();
+    let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
+    if EXCLUDED_DEVELOPER_EXE_STEMS.contains(&stem) || is_python_tool_stem(stem) {
+        return true;
+    }
+    let Some(path) = path else {
+        return false;
+    };
+    let normalized = path.replace('/', "\\").to_ascii_lowercase();
+    EXCLUDED_DEVELOPER_PATH_MARKERS
+        .iter()
+        .any(|marker| normalized.contains(marker))
+        || is_python_install_path(&normalized)
+}
+
 /// Normalizes a discovered executable name to the lowercase `name.exe` form
 /// the enforcement layer matches, rejecting paths/invalid names and processes
 /// that enforcement protects (so the picker never suggests useless entries).
@@ -143,20 +228,16 @@ fn canonical_exe(name: &str) -> Option<String> {
 fn merge_app_seeds(seeds: Vec<AppSeed>) -> Vec<AppCandidate> {
     let mut merged: HashMap<String, AppEntry> = HashMap::new();
     for seed in seeds {
+        if is_excluded_developer_tool(&seed.exe, seed.path.as_deref()) {
+            continue;
+        }
         let Some(exe) = canonical_exe(&seed.exe) else {
             continue;
         };
         let fallback_name = default_app_name(&exe);
-        let has_explicit_name = seed
-            .name
-            .as_ref()
-            .is_some_and(|name| !name.trim().is_empty());
-        let candidate_name = seed
-            .name
-            .as_ref()
-            .map(|name| name.trim().to_string())
-            .filter(|name| !name.is_empty())
-            .unwrap_or_else(|| fallback_name.clone());
+        let explicit_name = seed.name.as_deref().and_then(clean_app_display_name);
+        let has_explicit_name = explicit_name.is_some();
+        let candidate_name = explicit_name.unwrap_or_else(|| fallback_name.clone());
         let name_rank = if has_explicit_name {
             seed.name_rank
         } else {
@@ -1471,6 +1552,60 @@ mod tests {
         assert_eq!(candidates[0].source, SOURCE_RUNNING);
         assert_eq!(candidates[1].exe, "zed.exe");
         assert_eq!(candidates[1].source, SOURCE_SHORTCUT);
+    }
+
+    #[test]
+    fn cleans_app_names_and_hides_developer_tools() {
+        let seed = |exe: &str, name: &str, path: Option<&str>| AppSeed {
+            exe: exe.into(),
+            name: Some(name.into()),
+            name_rank: NAME_RANK_UNINSTALL,
+            source: SOURCE_INSTALLED,
+            path: path.map(str::to_string),
+        };
+        let candidates = merge_app_seeds(vec![
+            seed(
+                "python.exe",
+                "Python 3.12",
+                Some(r"C:\Users\me\AppData\Local\Programs\Python\Python312\python.exe"),
+            ),
+            seed(
+                "pip.exe",
+                "pip",
+                Some(r"C:\Users\me\AppData\Local\Programs\Python\Python312\Scripts\pip.exe"),
+            ),
+            seed(
+                "devenv.exe",
+                "Visual Studio 2022",
+                Some(
+                    r"C:\Program Files\Microsoft Visual Studio\2022\Community\Common7\IDE\devenv.exe",
+                ),
+            ),
+            seed(
+                "signtool.exe",
+                "SignTool",
+                Some(r"C:\Program Files (x86)\Windows Kits\10\bin\x64\signtool.exe"),
+            ),
+            seed("windbg.exe", "WinDbg", None),
+            seed(
+                "Code.exe",
+                "Visual Studio Code",
+                Some(r"C:\Program Files\Microsoft VS Code\Code.exe"),
+            ),
+            seed(
+                "brave.exe",
+                "Brave.exe",
+                Some(r"C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe"),
+            ),
+        ]);
+
+        assert_eq!(
+            candidates
+                .iter()
+                .map(|candidate| (candidate.exe.as_str(), candidate.name.as_str()))
+                .collect::<Vec<_>>(),
+            vec![("brave.exe", "Brave"), ("code.exe", "Visual Studio Code")]
+        );
     }
 
     #[test]

@@ -134,6 +134,8 @@ Merge, dedupe by exe name, grouped in the UI:
 Display names are upgraded from running/installed metadata while the primary
 source group follows Running > Installed > Shortcut; protected processes are
 filtered out so the picker never suggests something enforcement cannot close.
+Developer tooling (Python tools, Windows SDK/Kits, Visual Studio/MSBuild,
+debuggers) is hidden from suggestions, and display names drop `.exe` suffixes.
 App icons are extracted from each executable with `SHGetFileInfoW`, converted
 to 32-bit RGBA, PNG-encoded, cached in memory, and returned as data URLs.
 Later: Store apps via `Windows.Management.Deployment.PackageManager` (WinRT)
@@ -150,9 +152,10 @@ if needed.
 3. Browser bookmarks, read-only and opt-in: Chrome/Edge `Bookmarks` JSON
    under the user-data dir; Firefox `places.sqlite` (copy-then-read,
    `moz_places` domains only, via bundled SQLite).
-Chromium icons use the local `_favicon` cache returned as data URLs; Firefox
-icons use the data URIs exposed by `tab.favIconUrl`. Tabs without an icon fall
-back to a letter badge, and the desktop app never fetches remote favicons. The
+Chromium icons use the local `_favicon` cache returned as data URLs (with a
+per-icon timeout and origin fallback); Firefox icons use the data URIs exposed
+by `tab.favIconUrl`. Tabs without an icon fall back to a letter badge, and the
+desktop app never fetches remote favicons. The
 static suggested-site list was removed. Bookmarks are only read after the user ticks the opt-in checkbox;
 the picker groups suggestions by source (Open tabs > Used in your activities >
 Browser bookmarks) with icons and supports search and free-text entry.
