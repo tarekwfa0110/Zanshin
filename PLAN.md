@@ -239,7 +239,11 @@ covered by `npm run test:recommender` (Node test runner).
   registered under `HKCU\Software\Mozilla\NativeMessagingHosts`. The native
   host distinguishes Firefox (argv1 = manifest path, argv2 = add-on ID) from
   Chromium (argv1 = `chrome-extension://<id>/`) and validates the caller
-  against `allowed-extension-ids.txt` either way.
+  against `allowed-extension-ids.txt` either way. The Chromium manifest
+  pins a `key`, giving every unpacked load the stable ID
+  `ieebkimalkobjnkhagllclndigjcohcj`; the app registers that ID (plus
+  Firefox) itself at startup, so users never copy an extension ID or run
+  the install script.
 - **Brave/Opera/Arc (Chromium forks)**: their `NativeMessagingHosts` keys
   (`BraveSoftware\Brave-Browser`, `Opera Software\Opera Stable`,
   `ArcBrowser\Arc`) are registered by the install script and by the app's

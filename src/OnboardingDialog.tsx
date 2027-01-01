@@ -9,7 +9,6 @@ type OnboardingDialogProps = {
   returnFocusRef?: RefObject<HTMLElement | null>;
 };
 
-const CHROMIUM_EXTENSION_ID = /^[a-p]{32}$/;
 const POLL_MS = 3000;
 
 async function copyToClipboard(text: string): Promise<boolean> {
@@ -23,11 +22,7 @@ async function copyToClipboard(text: string): Promise<boolean> {
 
 export default function OnboardingDialog({ onClose, returnFocusRef }: OnboardingDialogProps) {
   const [status, setStatus] = useState<IntegrationStatus | null>(null);
-  const [extensionId, setExtensionId] = useState("");
-  const [chromiumId, setChromiumId] = useState("");
-  const [showIdInput, setShowIdInput] = useState(false);
   const [copied, setCopied] = useState<string | null>(null);
-  const [isRegistering, setIsRegistering] = useState(false);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [message, setMessage] = useState<string | null>(null);
@@ -58,43 +53,6 @@ export default function OnboardingDialog({ onClose, returnFocusRef }: Onboarding
     if (await copyToClipboard(value)) setCopied(key);
   };
 
-  const register = async () => {
-    const trimmed = extensionId.trim().toLowerCase();
-    setError(null);
-    setMessage(null);
-    if (!CHROMIUM_EXTENSION_ID.test(trimmed)) {
-      setError("Paste the 32-letter ID from your browser's extensions page.");
-      return;
-    }
-    setIsRegistering(true);
-    try {
-      const updated = await invoke<IntegrationStatus>("register_native_host", {
-        extensionId: trimmed,
-      });
-      setStatus(updated);
-      setMessage("Done — restart your browser.");
-    } catch (registerError) {
-      setError(String(registerError));
-    } finally {
-      setIsRegistering(false);
-    }
-  };
-
-  const registerFirefox = async () => {
-    setError(null);
-    setMessage(null);
-    setIsRegistering(true);
-    try {
-      const updated = await invoke<IntegrationStatus>("register_firefox_host");
-      setStatus(updated);
-      setMessage("Done — restart Firefox.");
-    } catch (registerError) {
-      setError(String(registerError));
-    } finally {
-      setIsRegistering(false);
-    }
-  };
-
   const connected = Boolean(status?.last_connection_at);
   const chromiumRegistered =
     status?.browsers.some(
@@ -107,27 +65,17 @@ export default function OnboardingDialog({ onClose, returnFocusRef }: Onboarding
     ) ?? false;
   const alreadyRegistered = chromiumRegistered && firefoxRegistered;
 
-  /** One primary action: register Firefox now, and Chromium as soon as its
-   * ID is pasted below (Chromium extensions only connect once registered). */
+  /** One primary action: Zanshin registers itself for every supported
+   * browser (the extension ID is pinned in its manifest, so there is no
+   * ID to copy). */
   const primaryAction = async () => {
     setBusyAction("primary");
     setError(null);
     setMessage(null);
     try {
-      const firefoxUpdated = await invoke<IntegrationStatus>("register_firefox_host");
-      setStatus(firefoxUpdated);
-      const trimmed = chromiumId.trim().toLowerCase();
-      if (CHROMIUM_EXTENSION_ID.test(trimmed)) {
-        const updated = await invoke<IntegrationStatus>("register_native_host", {
-          extensionId: trimmed,
-        });
-        setStatus(updated);
-        setMessage("Browser guard registered — restart your browser.");
-      } else {
-        setMessage(
-          "Firefox registered. Paste your Chromium extension ID below to finish Chrome/Edge/Brave/Opera/Arc.",
-        );
-      }
+      const updated = await invoke<IntegrationStatus>("register_browser_guard");
+      setStatus(updated);
+      setMessage("Browser guard registered — restart your browser.");
     } catch (primaryError) {
       setError(String(primaryError));
     } finally {
@@ -170,19 +118,10 @@ export default function OnboardingDialog({ onClose, returnFocusRef }: Onboarding
             {busyAction === "primary" ? "Connecting…" : "Connect my browser"}
           </button>
           <p className="field-note">
-            Registers Firefox instantly. For Chrome/Edge/Brave/Opera/Arc, load the extension
-            (below), paste its ID here, then press Connect again:
+            Zanshin registers itself with Chrome, Edge, Brave, Opera, Arc, and Firefox — no
+            extension ID to copy. Load the folder below, press Connect, then restart your
+            browser:
           </p>
-          <div className="onboarding-register">
-            <input
-              type="text"
-              value={chromiumId}
-              spellCheck={false}
-              placeholder="Chromium extension ID (32 letters a–p)"
-              aria-label="Chromium extension ID"
-              onChange={(event) => setChromiumId(event.target.value)}
-            />
-          </div>
         </div>
       )}
 
@@ -225,46 +164,6 @@ export default function OnboardingDialog({ onClose, returnFocusRef }: Onboarding
           Open <code>about:debugging#/runtime/this-firefox</code> → <b>Load Temporary Add-on</b>{" "}
           → pick <code>manifest.json</code> in that folder. It resets when Firefox restarts.
         </p>
-        <button
-          type="button"
-          className="btn btn-ghost"
-          disabled={isRegistering}
-          onClick={() => void registerFirefox()}
-        >
-          Register Firefox host
-        </button>
-      </details>
-
-      <details className="onboarding-more">
-        <summary>Need to paste an extension ID?</summary>
-        {showIdInput ? (
-          <div className="onboarding-register">
-            <input
-              type="text"
-              value={extensionId}
-              spellCheck={false}
-              placeholder="32-letter ID from the extensions page"
-              aria-label="Extension ID"
-              onChange={(event) => setExtensionId(event.target.value)}
-            />
-            <button
-              type="button"
-              className="btn"
-              disabled={isRegistering}
-              onClick={() => void register()}
-            >
-              {isRegistering ? "Registering…" : "Register"}
-            </button>
-          </div>
-        ) : (
-          <button
-            type="button"
-            className="btn btn-ghost"
-            onClick={() => setShowIdInput(true)}
-          >
-            Paste extension ID
-          </button>
-        )}
       </details>
 
       {error && (

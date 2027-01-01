@@ -1058,6 +1058,16 @@ async fn register_native_host(
 }
 
 #[tauri::command]
+async fn register_browser_guard() -> Result<integration::IntegrationStatus, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let current_exe = std::env::current_exe().ok();
+        integration::register_browser_guard(current_exe.as_deref())
+    })
+    .await
+    .map_err(|error| format!("Could not register browser guard: {error}"))?
+}
+
+#[tauri::command]
 async fn register_firefox_host() -> Result<integration::IntegrationStatus, String> {
     tauri::async_runtime::spawn_blocking(|| {
         let current_exe = std::env::current_exe().ok();
@@ -2240,6 +2250,15 @@ pub fn run() {
         .setup(|app| {
             #[cfg(windows)]
             notify::set_app_user_model_id();
+            // Keep the browser-guard registration current (pinned Chromium
+            // extension ID + Firefox) without asking users to copy IDs or
+            // run scripts. Best-effort: retries on the next launch.
+            #[cfg(windows)]
+            if let Err(error) =
+                integration::register_browser_guard(std::env::current_exe().ok().as_deref())
+            {
+                eprintln!("Could not register browser guard: {error}");
+            }
             let show_item =
                 tauri::menu::MenuItem::with_id(app, "show", "Show Zanshin", true, None::<&str>)?;
             let pause_item =
@@ -2339,6 +2358,7 @@ pub fn run() {
             set_autostart_enabled,
             get_integration_status,
             register_native_host,
+            register_browser_guard,
             register_firefox_host,
             enforcement_supported,
             get_enforcement_health,

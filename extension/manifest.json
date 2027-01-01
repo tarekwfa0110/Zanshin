@@ -1,5 +1,6 @@
 {
   "manifest_version": 3,
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAs9fn/CPscvpCPb+gV4CJUBuzlUkutelX7hU9d6De6zufvmDpnLvyzcOnBf3KS3jUQAT1+ugjpnK3A0ys1z22baLfiV9uAqFn/fmsyLzHbkyBcXs6AN+wyurbRPa2fMpE3ffJmv8C21Mm8Ajbx4wH0bXDkpqQYXfcfDfTcxCbNyBLLenE5+MNPpGBK+3VRICAZcasWFRm1TABLCJM6B5mElBc3GHkVCUuteamFllgji7yRM/Ktl0gbEXAZCDzcNb0D7PMK8HRY+ux2HfiBw+2WFYswIjbgmLyhkCh9qIs1Ln7MKp07aeWp0HRuMMLy884lG9zFOA4Dk0WrJF/vL/uvwIDAQAB",
   "name": "Zanshin Focus Guard",
   "version": "0.1.0",
   "description": "Enforces the active Zanshin focus session's website allowlist.",

@@ -1,5 +1,8 @@
 param(
-    [string[]]$ExtensionId = @(),
+    # Pinned ID derived from the `key` in extension/manifest.json. The app
+    # registers this itself at startup; the parameter remains for legacy
+    # unpacked loads registered by hand.
+    [string[]]$ExtensionId = @("ieebkimalkobjnkhagllclndigjcohcj"),
 
     [string]$HostExecutablePath
 )

@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -100,4 +101,25 @@ test("manifests request tabs and the Chromium favicon API, but not favicon in Fi
   }
   assert.ok(chromium.permissions.includes("favicon"));
   assert.equal(firefox.permissions.includes("favicon"), false);
+});
+
+test("the Chromium manifest pins a stable extension ID via its key", () => {
+  const chromium = JSON.parse(
+    readFileSync(path.join(repoRoot, "extension", "manifest.json"), "utf8"),
+  );
+  const firefox = JSON.parse(
+    readFileSync(path.join(repoRoot, "extension-firefox", "manifest.json"), "utf8"),
+  );
+  assert.equal(typeof chromium.key, "string");
+  assert.equal(firefox.key, undefined);
+  // Chromium derives an unpacked extension's ID from the SHA-256 of the
+  // DER public key: first 32 hex chars mapped 0-9a-f to a-p.
+  const der = Buffer.from(chromium.key, "base64");
+  const digest = createHash("sha256").update(der).digest("hex");
+  const id = digest
+    .slice(0, 32)
+    .split("")
+    .map((c) => String.fromCharCode("a".charCodeAt(0) + parseInt(c, 16)))
+    .join("");
+  assert.equal(id, "ieebkimalkobjnkhagllclndigjcohcj");
 });

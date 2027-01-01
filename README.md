@@ -71,30 +71,19 @@ Website enforcement uses the **Zanshin Focus Guard** Manifest V3 extension and a
 
 The NSIS installer places everything under `%LOCALAPPDATA%\Zanshin` (the MSI installs under `Program Files\Zanshin` by default):
 
-1. In Chrome, open `chrome://extensions` (or `edge://extensions`, `brave://extensions`, `opera://extensions`, `arc://extensions`), enable Developer mode, and choose **Load unpacked**. Select the installed `extension` folder (for example `%LOCALAPPDATA%\Zanshin\extension`). Copy the extension ID shown by the browser.
-2. Register the bundled host for the browser(s) you use:
+1. Start Zanshin once. It registers the browser guard itself at startup: the Chromium extension ID is pinned by the `key` in `extension/manifest.json` (`ieebkimalkobjnkhagllclndigjcohcj` from any folder/profile), so there is no extension ID to copy and no script to run. (The onboarding dialog's **Connect my browser** button re-runs the same registration.)
+2. In Chrome, open `chrome://extensions` (or `edge://extensions`, `brave://extensions`, `opera://extensions`, `arc://extensions`), enable Developer mode, and choose **Load unpacked**. Select the installed `extension` folder (for example `%LOCALAPPDATA%\Zanshin\extension`).
 
-   ```powershell
-   & "$env:LOCALAPPDATA\Zanshin\scripts\install-native-host.ps1" -ExtensionId "your-32-character-extension-id"
-   ```
-
-   Pass one ID per Chromium browser/profile you loaded the extension into: `-ExtensionId @("chrome-id", "edge-id")`. The script locates the installed `zanshin-native-host.exe` automatically. For an MSI install, run the script from `C:\Program Files\Zanshin\scripts`.
-
-   For Firefox, in `about:debugging#/runtime/this-firefox` choose **Load Temporary Add-on** and select the `manifest.json` in the installed `extension-firefox` folder (add-on ID `zanshin-focus-guard@zanshin.local`). Temporary add-ons are removed when Firefox restarts; re-load the folder or install a signed build after restarting. The install script (and the onboarding dialog's **Register Firefox host** button) always writes the Firefox native-host registration, with or without Chromium IDs.
+   For Firefox, in `about:debugging#/runtime/this-firefox` choose **Load Temporary Add-on** and select the `manifest.json` in the installed `extension-firefox` folder (add-on ID `zanshin-focus-guard@zanshin.local`). Temporary add-ons are removed when Firefox restarts; re-load the folder or install a signed build after restarting.
 
 3. Restart the browser. The extension popup should show **Connected · no active session** when Zanshin is not running a focus session.
 
 ### From a development checkout
 
 1. Build the native host with `npm run build:native-host`.
-2. Load the repository's `extension` folder as an unpacked extension and copy the extension ID.
-3. Register the host with an explicit executable path:
-
-   ```powershell
-   .\scripts\install-native-host.ps1 -ExtensionId "your-32-character-extension-id" -HostExecutablePath ".\src-tauri\target\release\zanshin-native-host.exe"
-   ```
-
-4. Restart the browser.
+2. Load the repository's `extension` folder as an unpacked extension. Its ID is pinned by the manifest `key`, and the desktop app registers that ID itself at startup, so no ID copying or script is needed. (Manual equivalent:
+   `.\scripts\install-native-host.ps1 -HostExecutablePath ".\src-tauri\target\release\zanshin-native-host.exe"`.)
+3. Restart the browser.
 
 The installer writes per-user native messaging registrations under HKCU for Chrome, Edge, Brave, Opera, Arc, and Firefox (Firefox uses a separate manifest with `allowed_extensions` instead of `allowed_origins`). It does not require administrator privileges. To remove the registrations, run `scripts/uninstall-native-host.ps1`. The Firefox variant is generated from `extension/` by `npm run build:firefox-extension`; `npm run test:extension` fails if the committed copy drifts.
 

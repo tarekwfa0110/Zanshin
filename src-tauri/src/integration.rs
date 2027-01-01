@@ -19,6 +19,10 @@ pub const BROWSER_OPERA: &str = "Opera";
 pub const BROWSER_ARC: &str = "Arc";
 pub const BROWSER_FIREFOX: &str = "Firefox";
 pub const FIREFOX_ADDON_ID: &str = "zanshin-focus-guard@zanshin.local";
+/// Stable Chromium extension ID derived from the `key` pinned in
+/// `extension/manifest.json`, so unpacked loads get the same ID from any
+/// folder/profile and Zanshin can register it without user input.
+pub const PINNED_CHROMIUM_EXTENSION_ID: &str = "ieebkimalkobjnkhagllclndigjcohcj";
 
 const CHROMIUM_BROWSER_KEYS: &[(&str, &str)] = &[
     (
@@ -325,7 +329,9 @@ fn install_host_executable(current_exe: Option<&Path>) -> Result<(PathBuf, PathB
         .map_err(|error| format!("Failed to create native messaging directory: {error}"))?;
 
     let host_path = dir.join("zanshin-native-host.exe");
-    if !same_file(&source, &host_path) {
+    // Skip the copy when the installed host is already identical: the file
+    // cannot be overwritten while a connected extension is using it.
+    if !same_file(&source, &host_path) && !files_equal(&source, &host_path) {
         fs::copy(&source, &host_path)
             .map_err(|error| format!("Failed to install native host executable: {error}"))?;
     }
@@ -382,6 +388,13 @@ pub fn register_native_host(
     Ok(status(current_exe))
 }
 
+/// Registers the pinned Chromium extension ID (plus Firefox). Used at
+/// startup so users never have to copy an extension ID or run a script;
+/// previously registered IDs are preserved.
+pub fn register_browser_guard(current_exe: Option<&Path>) -> Result<IntegrationStatus, String> {
+    register_native_host(PINNED_CHROMIUM_EXTENSION_ID, current_exe)
+}
+
 pub fn register_firefox_host(current_exe: Option<&Path>) -> Result<IntegrationStatus, String> {
     let (dir, host_path) = install_host_executable(current_exe)?;
     let mut ids = read_allowed_ids();
@@ -395,6 +408,16 @@ fn same_file(first: &Path, second: &Path) -> bool {
         (Ok(a), Ok(b)) => a == b,
         _ => false,
     }
+}
+
+fn files_equal(first: &Path, second: &Path) -> bool {
+    let Ok(a) = fs::read(first) else {
+        return false;
+    };
+    let Ok(b) = fs::read(second) else {
+        return false;
+    };
+    a == b
 }
 
 #[cfg(windows)]
@@ -556,8 +579,8 @@ fn registry_write_string(_path: &str, _value: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        build_chromium_manifest, build_firefox_manifest, extract_allowed_ids,
-        validate_extension_id, FIREFOX_ADDON_ID, HOST_NAME,
+        build_chromium_manifest, build_firefox_manifest, extract_allowed_ids, files_equal,
+        validate_extension_id, FIREFOX_ADDON_ID, HOST_NAME, PINNED_CHROMIUM_EXTENSION_ID,
     };
 
     #[test]
@@ -569,6 +592,32 @@ mod tests {
         assert!(validate_extension_id("short").is_err());
         assert!(validate_extension_id("zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz").is_err());
         assert!(validate_extension_id("lkbplcbpiehlnfogkiajohhngibfjie0").is_err());
+    }
+
+    #[test]
+    fn pinned_chromium_id_is_valid() {
+        // Must match the ID derived from the `key` in extension/manifest.json
+        // (asserted by the extension tests).
+        assert_eq!(
+            validate_extension_id(PINNED_CHROMIUM_EXTENSION_ID).unwrap(),
+            "ieebkimalkobjnkhagllclndigjcohcj"
+        );
+    }
+
+    #[test]
+    fn files_equal_compares_contents() {
+        let dir = std::env::temp_dir().join(format!("zanshin-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a.bin");
+        let b = dir.join("b.bin");
+        let c = dir.join("c.bin");
+        std::fs::write(&a, b"same").unwrap();
+        std::fs::write(&b, b"same").unwrap();
+        std::fs::write(&c, b"diff").unwrap();
+        assert!(files_equal(&a, &b));
+        assert!(!files_equal(&a, &c));
+        assert!(!files_equal(&a, &dir.join("missing.bin")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
