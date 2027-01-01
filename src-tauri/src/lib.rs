@@ -1680,6 +1680,7 @@ fn start_session_monitor(app: AppHandle) {
         let mut last_backlog_retry: Option<Instant> = None;
         let mut last_session_id: Option<String> = None;
         let mut notified_five_minute_session: Option<String> = None;
+        let mut notified_blocked_apps_session: Option<String> = None;
         // Last successfully loaded settings; a transient read failure keeps
         // enforcing with these instead of dropping protected apps.
         let mut last_settings: Option<settings::Settings> = None;
@@ -1798,6 +1799,7 @@ fn start_session_monitor(app: AppHandle) {
                             publish_pending_closures(&app, &HashMap::new());
                             last_session_id = None;
                             notified_five_minute_session = None;
+                            notified_blocked_apps_session = None;
                             let record_result =
                                 record_session_history_locked(&app, &active, active.ends_at, true);
                             let write_result = if record_result.is_ok() {
@@ -1864,6 +1866,7 @@ fn start_session_monitor(app: AppHandle) {
                                 begin_session_violations_locked(&app, &active.session_id).err();
                             last_session_id = Some(active.session_id.clone());
                             notified_five_minute_session = None;
+                            notified_blocked_apps_session = None;
                             session_started_for_notification = settings.notify_session_start;
                             transition_error = match (teardown_error, begin_error) {
                                 (Some(teardown), Some(begin)) => {
@@ -1887,6 +1890,7 @@ fn start_session_monitor(app: AppHandle) {
                         publish_pending_closures(&app, &HashMap::new());
                         let had_session = last_session_id.take().is_some();
                         notified_five_minute_session = None;
+                        notified_blocked_apps_session = None;
                         merge_and_clear_previous_session_violations_locked(&app);
                         update_tray(&app, None);
                         if had_session && settings.auto_reopen_closed_apps {
@@ -1937,6 +1941,9 @@ fn start_session_monitor(app: AppHandle) {
                         active.activity.name, active.activity.duration_minutes
                     ),
                 );
+                // A start toast already covers this session; avoid a second
+                // burst of "Distracting apps closed" toasts during enforcement.
+                notified_blocked_apps_session = Some(active.session_id.clone());
             }
 
             if active.is_paused() {
@@ -2058,6 +2065,7 @@ fn start_session_monitor(app: AppHandle) {
             // process instance before executable-level deduplication.
             let violation_result = capture_closed_app_violations(&app, &confirmed_exits);
             if settings.notify_blocked_apps
+                && notified_blocked_apps_session.as_deref() != Some(active.session_id.as_str())
                 && pending_processes
                     .keys()
                     .any(|identity| !pending_before.contains(identity))
@@ -2067,6 +2075,7 @@ fn start_session_monitor(app: AppHandle) {
                     "Distracting apps closed",
                     "All blocklisted apps are closed. You can reopen them when the session ends.",
                 );
+                notified_blocked_apps_session = Some(active.session_id.clone());
             }
             // Publish confirmed closures after every pass so a restart
             // cannot lose them while the session is still running. Keep
@@ -2229,6 +2238,8 @@ pub fn run() {
             }
         })
         .setup(|app| {
+            #[cfg(windows)]
+            notify::set_app_user_model_id();
             let show_item =
                 tauri::menu::MenuItem::with_id(app, "show", "Show Zanshin", true, None::<&str>)?;
             let pause_item =
