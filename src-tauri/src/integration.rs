@@ -332,8 +332,17 @@ fn install_host_executable(current_exe: Option<&Path>) -> Result<(PathBuf, PathB
     // Skip the copy when the installed host is already identical: the file
     // cannot be overwritten while a connected extension is using it.
     if !same_file(&source, &host_path) && !files_equal(&source, &host_path) {
-        fs::copy(&source, &host_path)
-            .map_err(|error| format!("Failed to install native host executable: {error}"))?;
+        if let Err(error) = fs::copy(&source, &host_path) {
+            // An upgrade while a browser still runs the old host: keep the
+            // existing host binary and still update the registration below;
+            // the copy is retried on the next launch / Connect action.
+            if !host_path.is_file() {
+                return Err(format!("Failed to install native host executable: {error}"));
+            }
+            eprintln!(
+                "Could not update native host executable ({error}); keeping the existing host."
+            );
+        }
     }
     Ok((dir, host_path))
 }

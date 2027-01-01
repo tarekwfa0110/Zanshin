@@ -83,7 +83,7 @@ The NSIS installer places everything under `%LOCALAPPDATA%\Zanshin` (the MSI ins
 1. Build the native host with `npm run build:native-host`.
 2. Load the repository's `extension` folder as an unpacked extension. Its ID is pinned by the manifest `key`, and the desktop app registers that ID itself at startup, so no ID copying or script is needed. (Manual equivalent:
    `.\scripts\install-native-host.ps1 -HostExecutablePath ".\src-tauri\target\release\zanshin-native-host.exe"`.)
-3. Restart the browser.
+3. Start the Zanshin desktop app (`npm run tauri dev`) so startup registration runs, then restart the browser and check the extension popup.
 
 The installer writes per-user native messaging registrations under HKCU for Chrome, Edge, Brave, Opera, Arc, and Firefox (Firefox uses a separate manifest with `allowed_extensions` instead of `allowed_origins`). It does not require administrator privileges. To remove the registrations, run `scripts/uninstall-native-host.ps1`. The Firefox variant is generated from `extension/` by `npm run build:firefox-extension`; `npm run test:extension` fails if the committed copy drifts.
 
