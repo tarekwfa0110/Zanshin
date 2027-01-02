@@ -267,6 +267,7 @@ export default function SettingsPage({
           <input
             type="checkbox"
             checked={settings.auto_reopen_closed_apps}
+            disabled={isSaving}
             onChange={(event) => update("auto_reopen_closed_apps", event.target.checked)}
           />
         </label>

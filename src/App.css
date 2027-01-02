@@ -11,7 +11,7 @@
   --line-soft: #e6dfd0;
   --vermilion: #b23a2a;
   --warning: #9a6b1f;
-  --wash: var(--wash);
+  --wash: rgba(255, 253, 247, .55);
   --serif: 'Shippori Mincho', 'Noto Serif JP', Georgia, 'Times New Roman', serif;
   --sans: 'Zen Kaku Gothic New', 'Segoe UI', Arial, sans-serif;
   --ease: cubic-bezier(.22, .68, .22, 1);
