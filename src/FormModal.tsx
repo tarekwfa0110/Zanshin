@@ -55,6 +55,7 @@ function FormModal({
   const [websiteError, setWebsiteError] = useState<string | null>(null);
   const [includeBookmarks, setIncludeBookmarks] = useState(false);
   const websiteRequest = useRef(0);
+  const websitesLoadedRef = useRef(false);
 
   const loadApps = () => {
     const requestId = ++appRequest.current;
@@ -74,13 +75,18 @@ function FormModal({
 
   const loadWebsites = (bookmarks: boolean) => {
     const requestId = ++websiteRequest.current;
-    setWebsiteLoading(true);
+    // Refreshing (e.g. toggling bookmarks) after the first load keeps the
+    // current list on screen instead of flashing the loading state.
+    if (!websitesLoadedRef.current) setWebsiteLoading(true);
     setWebsiteError(null);
     invoke<WebsiteCandidate[]>("get_website_candidates", {
       includeBookmarks: bookmarks,
     })
       .then((result) => {
-        if (websiteRequest.current === requestId) setWebsiteCandidates(result);
+        if (websiteRequest.current === requestId) {
+          websitesLoadedRef.current = true;
+          setWebsiteCandidates(result);
+        }
       })
       .catch((loadError: unknown) => {
         if (websiteRequest.current === requestId) setWebsiteError(String(loadError));

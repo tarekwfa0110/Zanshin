@@ -261,7 +261,9 @@ export default function CandidatePicker({
           </button>
         )}
       </div>
-      {loading && <p className="picker-note">Loading suggestions…</p>}
+      {loading && candidates.length === 0 && (
+        <p className="picker-note">Loading suggestions…</p>
+      )}
       {error && (
         <div role="alert" className="callout warning picker-note">
           Couldn't load suggestions: {error}
@@ -292,12 +294,12 @@ export default function CandidatePicker({
           )}
         </p>
       )}
-      {!loading && !error && candidates.length > 0 && grouped.length === 0 && trimmedQuery && (
+      {candidates.length > 0 && grouped.length === 0 && trimmedQuery && (
         <div className="picker-list" role="group" aria-label={`${label} suggestions`}>
           <p className="picker-note">No matching suggestions — use the add button to enter it manually.</p>
         </div>
       )}
-      {!loading && !error && candidates.length > 0 && grouped.length > 0 && (
+      {candidates.length > 0 && grouped.length > 0 && (
         <div className="picker-list" role="group" aria-label={`${label} suggestions`}>
           {grouped.map(([source, items]) => (
               <div key={source} className="picker-group">
