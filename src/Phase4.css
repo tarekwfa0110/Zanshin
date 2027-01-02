@@ -16,7 +16,8 @@
 .field-row > span { display: flex; flex-direction: column; gap: 4px; max-width: 62ch; }
 .field-row small { font: 400 12px/1.6 var(--sans); color: var(--muted); }
 .field-row input[type="text"],
-.field-row input[type="number"] {
+.field-row input[type="number"],
+.field-row select {
   width: 240px; max-width: 45%; padding: 9px 12px; border: 1px solid var(--line);
   border-radius: 2px; background: rgba(255, 253, 247, .65); font: 400 13px var(--sans); color: var(--ink);
 }
@@ -42,6 +43,12 @@
 }
 .stats-table td { padding: 10px; border-bottom: 1px solid var(--line-soft); }
 
+.session-group + .session-group { margin-top: 18px; }
+.session-group-title {
+  display: flex; align-items: baseline; gap: 8px; margin: 0 0 2px;
+  font: 500 9.5px var(--sans); letter-spacing: .2em; text-transform: uppercase; color: var(--muted);
+}
+.session-group-title span { letter-spacing: 0; color: var(--faint); }
 .session-list { list-style: none; margin: 0; padding: 0; }
 .session-list li {
   display: flex; align-items: center; justify-content: space-between; gap: 16px;
@@ -111,7 +118,7 @@
 @media (max-width: 680px) {
   .stat-cards { grid-template-columns: repeat(2, 1fr); }
   .field-row { align-items: flex-start; flex-direction: column; }
-  .field-row input[type="text"], .field-row input[type="number"] { width: 100%; max-width: 100%; }
+  .field-row input[type="text"], .field-row input[type="number"], .field-row select { width: 100%; max-width: 100%; }
   .session-list li { align-items: flex-start; flex-direction: column; }
   .diag-grid { grid-template-columns: 1fr; }
 }

@@ -155,7 +155,6 @@ function FormModal({
       returnFocusRef={returnFocusRef}
     >
       <div className="paneltop">
-        <span className="lbl">{isEditing ? "Edit activity" : "New activity"}</span>
         <button
           type="button"
           className="x"
@@ -222,16 +221,10 @@ function FormModal({
           onRetry={loadApps}
           sourceOrder={APP_SOURCE_ORDER}
           sourceLabels={APP_SOURCE_LABELS}
-          placeholder="Search apps or type an executable, e.g. zed.exe"
+          placeholder="Search apps or type an executable, e.g. zanshin.exe"
           freeTextLabel="Add app"
           iconKind="app"
           disabled={isSubmitting}
-          footer={
-            <p className="field-hint">
-              Pick apps or type an executable name and press Enter. Commas paste multiple
-              entries.
-            </p>
-          }
         />
 
         <CandidatePicker
@@ -262,12 +255,6 @@ function FormModal({
                 />
                 Include bookmarks from Chrome, Edge and Firefox
               </label>
-              <p className="field-hint">
-                Open tabs and their icons come from the browser guard (incognito tabs are
-                skipped). Enter domains separated by commas; subdomains are included
-                automatically. Bookmarks are read locally and only domains/titles are shown;
-                nothing leaves this device.
-              </p>
             </>
           }
         />

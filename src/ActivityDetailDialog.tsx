@@ -2,8 +2,10 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import type { RefObject } from "react";
 import type { Activity } from "./Activity";
 import { formatAppName } from "./appName";
+import { CandidateIcon } from "./CandidatePicker";
 import Dialog from "./Dialog";
-import { categoryFor, describeActivity } from "./tatami";
+import { categoryFor } from "./tatami";
+import type { CandidateIconMaps } from "./useCandidateIcons";
 
 type ActivityDetailDialogProps = {
   activity: Activity;
@@ -14,6 +16,7 @@ type ActivityDetailDialogProps = {
   onDelete: () => void;
   onStart: () => void;
   returnFocusRef?: RefObject<HTMLElement | null>;
+  iconMaps?: CandidateIconMaps;
 };
 
 export default function ActivityDetailDialog({
@@ -25,6 +28,7 @@ export default function ActivityDetailDialog({
   onDelete,
   onStart,
   returnFocusRef,
+  iconMaps,
 }: ActivityDetailDialogProps) {
   const category = categoryFor(activity.name);
 
@@ -45,7 +49,6 @@ export default function ActivityDetailDialog({
         {category}
       </span>
       <h2>{activity.name}</h2>
-      <p>{describeActivity(activity)}</p>
       <div className="stats">
         <div>
           <small>Usual time</small>
@@ -61,7 +64,12 @@ export default function ActivityDetailDialog({
         <div className="chips">
           {activity.allowed_apps.length > 0 ? (
             activity.allowed_apps.map((app) => (
-              <span key={app} className="chip">
+              <span key={app} className="chip chip-with-icon">
+                <CandidateIcon
+                  icon={iconMaps?.apps.get(app.toLowerCase())}
+                  label={formatAppName(app)}
+                  kind="app"
+                />
                 {formatAppName(app)}
               </span>
             ))
@@ -78,12 +86,17 @@ export default function ActivityDetailDialog({
               <button
                 key={website}
                 type="button"
-                className="chip chip-button"
+                className="chip chip-button chip-with-icon"
                 title={`Open ${website} in your browser`}
                 onClick={() => {
                   void openUrl(`https://${website}`).catch(() => {});
                 }}
               >
+                <CandidateIcon
+                  icon={iconMaps?.websites.get(website.toLowerCase())}
+                  label={website}
+                  kind="website"
+                />
                 {website} ↗
               </button>
             ))

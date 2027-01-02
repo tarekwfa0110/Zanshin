@@ -32,7 +32,7 @@ type CandidatePickerProps = {
   footer?: ReactNode;
 };
 
-function CandidateIcon({
+export function CandidateIcon({
   icon,
   label,
   kind,
@@ -292,16 +292,14 @@ export default function CandidatePicker({
           )}
         </p>
       )}
-      {!loading && !error && candidates.length > 0 && (
+      {!loading && !error && candidates.length > 0 && grouped.length === 0 && trimmedQuery && (
         <div className="picker-list" role="group" aria-label={`${label} suggestions`}>
-          {grouped.length === 0 ? (
-            <p className="picker-note">
-              {trimmedQuery
-                ? "No matching suggestions — use the add button to enter it manually."
-                : "Every suggestion is already selected."}
-            </p>
-          ) : (
-            grouped.map(([source, items]) => (
+          <p className="picker-note">No matching suggestions — use the add button to enter it manually.</p>
+        </div>
+      )}
+      {!loading && !error && candidates.length > 0 && grouped.length > 0 && (
+        <div className="picker-list" role="group" aria-label={`${label} suggestions`}>
+          {grouped.map(([source, items]) => (
               <div key={source} className="picker-group">
                 <div className="picker-group-title">
                   {sourceLabels[source] ?? source}
@@ -339,8 +337,7 @@ export default function CandidatePicker({
                   )}
                 </div>
               </div>
-            ))
-          )}
+            ))}
         </div>
       )}
       {footer}

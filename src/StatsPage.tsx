@@ -23,6 +23,22 @@ function formatDuration(minutes: number) {
   return rest === 0 ? `${hours} h` : `${hours} h ${rest} min`;
 }
 
+const SESSION_GROUP_ORDER = ["Today", "Yesterday", "Last 7 days", "Last 30 days", "Older"] as const;
+
+function sessionGroupLabel(unixSeconds: number, nowMs: number): string {
+  const dayStart = (ms: number) => {
+    const date = new Date(ms);
+    date.setHours(0, 0, 0, 0);
+    return date.getTime();
+  };
+  const daysAgo = Math.round((dayStart(nowMs) - dayStart(unixSeconds * 1000)) / 86_400_000);
+  if (daysAgo <= 0) return "Today";
+  if (daysAgo === 1) return "Yesterday";
+  if (daysAgo <= 7) return "Last 7 days";
+  if (daysAgo <= 30) return "Last 30 days";
+  return "Older";
+}
+
 function formatDate(unixSeconds: number) {
   return new Date(unixSeconds * 1000).toLocaleString(undefined, {
     month: "short",
@@ -103,6 +119,21 @@ export default function StatsPage() {
     [history],
   );
 
+  const recentGroups = useMemo(() => {
+    const nowMs = Date.now();
+    const grouped = new Map<string, SessionHistoryEntry[]>();
+    for (const entry of recent.slice(0, 30)) {
+      const label = sessionGroupLabel(entry.started_at, nowMs);
+      const group = grouped.get(label) ?? [];
+      group.push(entry);
+      grouped.set(label, group);
+    }
+    return SESSION_GROUP_ORDER.filter((label) => grouped.has(label)).map((label) => ({
+      label,
+      entries: grouped.get(label) ?? [],
+    }));
+  }, [recent]);
+
   return (
     <main className="library stats-page">
       <div className="lib-head">
@@ -175,28 +206,30 @@ export default function StatsPage() {
 
           <section className="panel settings-panel">
             <h2>Recent sessions</h2>
-            <ul className="session-list">
-              {recent.slice(0, 30).map((entry) => (
-                <li key={entry.session_id}>
-                  <div>
-                    <b>{entry.activity_name}</b>
-                    <small>{formatDate(entry.started_at)}</small>
-                  </div>
-                  <div className="session-meta">
-                    <span>{formatDuration(Math.round(sessionSeconds(entry) / 60))}</span>
-                    <span className={entry.completed ? "badge ok" : "badge warn"}>
-                      {entry.completed ? "Completed" : "Ended early"}
-                    </span>
-                    {entry.violations.length > 0 && (
-                      <span className="badge">
-                        {entry.violations.length}{" "}
-                        {entry.violations.length === 1 ? "app closed" : "apps closed"}
-                      </span>
-                    )}
-                  </div>
-                </li>
-              ))}
-            </ul>
+            {recentGroups.map((group) => (
+              <div key={group.label} className="session-group">
+                <h3 className="session-group-title">
+                  {group.label}
+                  <span>{group.entries.length}</span>
+                </h3>
+                <ul className="session-list">
+                  {group.entries.map((entry) => (
+                    <li key={entry.session_id}>
+                      <div>
+                        <b>{entry.activity_name}</b>
+                        <small>{formatDate(entry.started_at)}</small>
+                      </div>
+                      <div className="session-meta">
+                        <span>{formatDuration(Math.round(sessionSeconds(entry) / 60))}</span>
+                        <span className={entry.completed ? "badge ok" : "badge warn"}>
+                          {entry.completed ? "Completed" : "Ended early"}
+                        </span>
+                      </div>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            ))}
           </section>
         </>
       )}

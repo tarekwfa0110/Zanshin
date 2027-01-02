@@ -14,6 +14,10 @@ fn default_grace_period() -> u64 {
     5
 }
 
+fn default_theme() -> String {
+    "system".to_string()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Settings {
     #[serde(default = "default_grace_period")]
@@ -36,6 +40,8 @@ pub struct Settings {
     pub extra_protected_apps: Vec<String>,
     #[serde(default)]
     pub onboarding_completed: bool,
+    #[serde(default = "default_theme")]
+    pub theme: String,
 }
 
 impl Default for Settings {
@@ -51,6 +57,7 @@ impl Default for Settings {
             notify_updates: true,
             extra_protected_apps: Vec::new(),
             onboarding_completed: false,
+            theme: default_theme(),
         }
     }
 }
@@ -58,6 +65,11 @@ impl Default for Settings {
 impl Settings {
     /// Clamp and normalize user-provided values before persisting or using them.
     pub fn sanitized(mut self) -> Self {
+        self.theme = match self.theme.trim().to_ascii_lowercase().as_str() {
+            "light" => "light".to_string(),
+            "dark" => "dark".to_string(),
+            _ => default_theme(),
+        };
         self.grace_period_secs = self.grace_period_secs.min(MAX_GRACE_PERIOD_SECS);
         let mut protected = Vec::new();
         for entry in self.extra_protected_apps {
@@ -147,6 +159,23 @@ mod tests {
     }
 
     #[test]
+    fn sanitizes_theme_values() {
+        for (input, expected) in [
+            ("light", "light"),
+            (" DARK ", "dark"),
+            ("system", "system"),
+            ("neon", "system"),
+            ("", "system"),
+        ] {
+            let settings = Settings {
+                theme: input.into(),
+                ..Default::default()
+            };
+            assert_eq!(settings.sanitized().theme, expected);
+        }
+    }
+
+    #[test]
     fn round_trips_through_disk() {
         let path = temp_settings_path();
         let settings = Settings {
@@ -160,6 +189,7 @@ mod tests {
             notify_updates: false,
             extra_protected_apps: vec!["obs64.exe".into()],
             onboarding_completed: true,
+            theme: "dark".into(),
         };
         save_to_path(&path, &settings).unwrap();
         let loaded = load_from_path(&path).unwrap();
@@ -174,6 +204,7 @@ mod tests {
         let loaded = load_from_path(&path).unwrap();
         assert_eq!(loaded.grace_period_secs, 10);
         assert!(loaded.browser_exemption_enabled);
+        assert_eq!(loaded.theme, "system");
         assert!(loaded.notify_session_start);
         assert!(loaded.notify_updates);
         assert!(!loaded.auto_reopen_closed_apps);

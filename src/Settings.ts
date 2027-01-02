@@ -1,3 +1,7 @@
+import type { ThemeMode } from "./theme";
+
+export type { ThemeMode };
+
 export type Settings = {
   grace_period_secs: number;
   browser_exemption_enabled: boolean;
@@ -9,6 +13,7 @@ export type Settings = {
   notify_updates: boolean;
   extra_protected_apps: string[];
   onboarding_completed: boolean;
+  theme: ThemeMode;
 };
 
 export const DEFAULT_SETTINGS: Settings = {
@@ -22,6 +27,7 @@ export const DEFAULT_SETTINGS: Settings = {
   notify_updates: true,
   extra_protected_apps: [],
   onboarding_completed: false,
+  theme: "system",
 };
 
 export type BrowserRegistration = {

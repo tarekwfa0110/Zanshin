@@ -3,7 +3,7 @@ import type { RefObject } from "react";
 import type { Activity } from "./Activity";
 import { formatAppName } from "./appName";
 import Dialog from "./Dialog";
-import { categoryFor, describeActivity } from "./tatami";
+import { categoryFor } from "./tatami";
 
 type SessionPrepDialogProps = {
   activity: Activity;
@@ -52,11 +52,7 @@ export default function SessionPrepDialog({
         {category}
       </span>
       <h2>{retry ? "Try again" : activity.name}</h2>
-      {retry && error ? (
-        <p>{error}</p>
-      ) : (
-        <p>{describeActivity(activity)}</p>
-      )}
+      {retry && error && <p>{error}</p>}
 
       <div className="stats">
         <div>

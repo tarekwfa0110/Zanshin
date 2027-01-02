@@ -6,6 +6,9 @@ import "./Phase4.css";
 import type { Activity, SessionHistoryEntry } from "./Activity";
 import ActivityDetailDialog from "./ActivityDetailDialog";
 import { formatAppName } from "./appName";
+import { CandidateIcon } from "./CandidatePicker";
+import { useCandidateIcons } from "./useCandidateIcons";
+import { applyTheme, isThemeMode } from "./theme";
 import FormModal from "./FormModal";
 import OnboardingDialog from "./OnboardingDialog";
 import PendingClosureWarnings from "./PendingClosureWarnings";
@@ -17,7 +20,6 @@ import TopBar, { type TopBarPage } from "./TopBar";
 import type { Settings } from "./Settings";
 import { ArrowIcon, PencilIcon, SearchIcon } from "./icons";
 import {
-  accessPreview,
   categoryFor,
   formatClock,
   kanjiForCategory,
@@ -79,6 +81,7 @@ function App() {
     extendSession,
   } = useActiveSession();
   const { zoomLevel, applyZoom } = useZoom();
+  const iconMaps = useCandidateIcons();
 
   useEffect(() => {
     invoke<Activity[]>("get_activities")
@@ -97,6 +100,7 @@ function App() {
   useEffect(() => {
     invoke<Settings>("get_settings")
       .then((loaded) => {
+        if (isThemeMode(loaded.theme)) applyTheme(loaded.theme);
         if (!loaded.onboarding_completed) setShowOnboarding(true);
       })
       .catch(() => {});
@@ -436,7 +440,53 @@ function App() {
                       </div>
                       <h2>{activity.name}</h2>
                       <span className="reason">{reason}</span>
-                      <p className="note">{accessPreview(activity)}</p>
+                      <span className="today-icons">
+                        {activity.allowed_apps.length === 0 &&
+                        activity.allowed_websites.length === 0 ? (
+                          <span className="note">No apps allowed — everything else closes.</span>
+                        ) : (
+                          <>
+                            {activity.allowed_apps.slice(0, 6).map((app) => (
+                              <span
+                                key={app}
+                                className="today-icon"
+                                title={formatAppName(app)}
+                                role="img"
+                                aria-label={formatAppName(app)}
+                              >
+                                <CandidateIcon
+                                  icon={iconMaps.apps.get(app.toLowerCase())}
+                                  label={formatAppName(app)}
+                                  kind="app"
+                                />
+                              </span>
+                            ))}
+                            {activity.allowed_apps.length > 6 && (
+                              <span className="today-icon-more">+{activity.allowed_apps.length - 6}</span>
+                            )}
+                            {activity.allowed_websites.slice(0, 6).map((website) => (
+                              <span
+                                key={website}
+                                className="today-icon"
+                                title={website}
+                                role="img"
+                                aria-label={website}
+                              >
+                                <CandidateIcon
+                                  icon={iconMaps.websites.get(website.toLowerCase())}
+                                  label={website}
+                                  kind="website"
+                                />
+                              </span>
+                            ))}
+                            {activity.allowed_websites.length > 6 && (
+                              <span className="today-icon-more">
+                                +{activity.allowed_websites.length - 6}
+                              </span>
+                            )}
+                          </>
+                        )}
+                      </span>
                       <div className="sc-foot">
                         <span className="time">{activity.typical_time}</span>
                         <span className="dot" />
@@ -577,6 +627,7 @@ function App() {
           onDelete={() => void handleDeleteActivity(chosenActivity)}
           onStart={() => requestStart(chosenActivity)}
           returnFocusRef={dialogReturnFocusRef}
+          iconMaps={iconMaps}
         />
       )}
 

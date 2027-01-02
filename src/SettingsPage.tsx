@@ -1,9 +1,21 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { check, type Update } from "@tauri-apps/plugin-updater";
+import type { AppCandidate } from "./Activity";
+import CandidatePicker from "./CandidatePicker";
+import type { PickerCandidate } from "./CandidatePicker";
 import DiagnosticsSection from "./DiagnosticsPage";
-import { DEFAULT_SETTINGS, type Settings } from "./Settings";
+import { DEFAULT_SETTINGS, type Settings, type ThemeMode } from "./Settings";
+import { applyTheme, isThemeMode } from "./theme";
 import { ZOOM_MAX, ZOOM_MIN } from "./useZoom";
+
+const PICKER_SOURCE_ORDER = ["running", "installed", "shortcut", "other"];
+const PICKER_SOURCE_LABELS: Record<string, string> = {
+  running: "Running apps",
+  installed: "Installed apps",
+  shortcut: "Start Menu shortcuts",
+  other: "Other",
+};
 
 type SettingsPageProps = {
   onOpenOnboarding: () => void;
@@ -24,7 +36,10 @@ export default function SettingsPage({
   const [autostartEnabled, setAutostartEnabled] = useState(false);
   const [autostartAvailable, setAutostartAvailable] = useState(true);
   const [autostartBusy, setAutostartBusy] = useState(false);
-  const [protectedDraft, setProtectedDraft] = useState("");
+  const [appCandidates, setAppCandidates] = useState<AppCandidate[]>([]);
+  const [appLoading, setAppLoading] = useState(true);
+  const [appError, setAppError] = useState<string | null>(null);
+  const appRequest = useRef(0);
   const [hasLoadedSettings, setHasLoadedSettings] = useState(false);
   const [updateStatus, setUpdateStatus] = useState<string | null>(null);
   const [updateError, setUpdateError] = useState<string | null>(null);
@@ -38,7 +53,6 @@ export default function SettingsPage({
     try {
       const loaded = await invoke<Settings>("get_settings");
       setSettings(loaded);
-      setProtectedDraft(loaded.extra_protected_apps.join(", "));
       setHasLoadedSettings(true);
     } catch (loadError) {
       setError(String(loadError));
@@ -47,9 +61,26 @@ export default function SettingsPage({
     }
   };
 
+  const loadApps = () => {
+    const requestId = ++appRequest.current;
+    setAppLoading(true);
+    setAppError(null);
+    invoke<AppCandidate[]>("get_app_candidates")
+      .then((result) => {
+        if (appRequest.current === requestId) setAppCandidates(result);
+      })
+      .catch((loadError: unknown) => {
+        if (appRequest.current === requestId) setAppError(String(loadError));
+      })
+      .finally(() => {
+        if (appRequest.current === requestId) setAppLoading(false);
+      });
+  };
+
   useEffect(() => {
     let cancelled = false;
     void loadSettings();
+    loadApps();
     invoke<boolean>("get_autostart_enabled")
       .then((enabled) => {
         if (!cancelled) setAutostartEnabled(enabled);
@@ -67,21 +98,31 @@ export default function SettingsPage({
     setSettings((current) => ({ ...current, [key]: value }));
   };
 
+  const pickerCandidates = useMemo<PickerCandidate[]>(
+    () =>
+      appCandidates.map((candidate) => ({
+        value: candidate.exe,
+        label: candidate.name,
+        source: candidate.source,
+        icon: candidate.icon,
+      })),
+    [appCandidates],
+  );
+
+  const handleThemeChange = (value: string) => {
+    const mode: ThemeMode = isThemeMode(value) ? value : "system";
+    applyTheme(mode);
+    update("theme", mode);
+  };
+
   const handleSave = async () => {
     if (!hasLoadedSettings) return;
     setError(null);
     setSavedMessage(null);
     setIsSaving(true);
-    const protectedApps = protectedDraft
-      .split(/[,\n]/)
-      .map((entry) => entry.trim())
-      .filter(Boolean);
     try {
-      const saved = await invoke<Settings>("update_settings", {
-        settings: { ...settings, extra_protected_apps: protectedApps },
-      });
+      const saved = await invoke<Settings>("update_settings", { settings });
       setSettings(saved);
-      setProtectedDraft(saved.extra_protected_apps.join(", "));
       setSavedMessage("Settings saved.");
     } catch (saveError) {
       setError(String(saveError));
@@ -202,32 +243,22 @@ export default function SettingsPage({
             onChange={(event) => update("browser_exemption_enabled", event.target.checked)}
           />
         </label>
-        <label className="field-row">
-          <span>
-            <b>Never close these apps</b>
-            <small>Executable names, comma-separated (e.g. obs64.exe).</small>
-          </span>
-          <input
-            type="text"
-            value={protectedDraft}
-            placeholder="obs64.exe, spotify.exe"
-            onChange={(event) => {
-              setSavedMessage(null);
-              setProtectedDraft(event.target.value);
-            }}
-          />
-        </label>
-        <label className="field-row">
-          <span>
-            <b>Reopen closed apps automatically</b>
-            <small>Restore apps Zanshin closed as soon as the session ends.</small>
-          </span>
-          <input
-            type="checkbox"
-            checked={settings.auto_reopen_closed_apps}
-            onChange={(event) => update("auto_reopen_closed_apps", event.target.checked)}
-          />
-        </label>
+        <CandidatePicker
+          id="never_close_apps_picker"
+          label="Never close these apps"
+          selected={settings.extra_protected_apps}
+          onChange={(next) => update("extra_protected_apps", next)}
+          candidates={pickerCandidates}
+          loading={appLoading}
+          error={appError}
+          onRetry={loadApps}
+          sourceOrder={PICKER_SOURCE_ORDER}
+          sourceLabels={PICKER_SOURCE_LABELS}
+          placeholder="Search apps or type an executable, e.g. obs64.exe"
+          freeTextLabel="Add app"
+          iconKind="app"
+          disabled={isSaving}
+        />
       </section>
 
       <section className="panel settings-panel" aria-label="Notification settings">
@@ -320,8 +351,51 @@ export default function SettingsPage({
         )}
       </section>
 
+      <section className="panel settings-panel" aria-label="Startup settings">
+        <h2>Startup and browser guard</h2>
+        <div className="field-row">
+          <span>
+            <b>Launch at sign-in</b>
+            <small>Start minimized in the tray.</small>
+          </span>
+          <input
+            type="checkbox"
+            disabled={!autostartAvailable || autostartBusy}
+            checked={autostartEnabled}
+            onChange={(event) => void toggleAutostart(event.target.checked)}
+          />
+        </div>
+        {!autostartAvailable && (
+          <p className="field-note">Autostart is not available on this platform.</p>
+        )}
+        <div className="field-row">
+          <span>
+            <b>Browser guard setup</b>
+            <small>Register the native host and check that the extension is connected.</small>
+          </span>
+          <button type="button" className="btn" onClick={onOpenOnboarding}>
+            Setup guide
+          </button>
+        </div>
+      </section>
+
       <section className="panel settings-panel" aria-label="Appearance settings">
         <h2>Appearance</h2>
+        <label className="field-row">
+          <span>
+            <b>Theme</b>
+            <small>System follows your OS appearance.</small>
+          </span>
+          <select
+            value={settings.theme ?? "system"}
+            onChange={(event) => handleThemeChange(event.target.value)}
+            aria-label="Theme"
+          >
+            <option value="system">System</option>
+            <option value="light">Light</option>
+            <option value="dark">Dark</option>
+          </select>
+        </label>
         <div className="field-row">
           <span>
             <b>Zoom</b>
@@ -360,34 +434,6 @@ export default function SettingsPage({
       </section>
 
       <DiagnosticsSection />
-
-      <section className="panel settings-panel" aria-label="Startup settings">
-        <h2>Startup and browser guard</h2>
-        <div className="field-row">
-          <span>
-            <b>Launch at sign-in</b>
-            <small>Start minimized in the tray.</small>
-          </span>
-          <input
-            type="checkbox"
-            disabled={!autostartAvailable || autostartBusy}
-            checked={autostartEnabled}
-            onChange={(event) => void toggleAutostart(event.target.checked)}
-          />
-        </div>
-        {!autostartAvailable && (
-          <p className="field-note">Autostart is not available on this platform.</p>
-        )}
-        <div className="field-row">
-          <span>
-            <b>Browser guard setup</b>
-            <small>Register the native host and check that the extension is connected.</small>
-          </span>
-          <button type="button" className="btn" onClick={onOpenOnboarding}>
-            Setup guide
-          </button>
-        </div>
-      </section>
 
       <div className="settings-actions">
         <button
