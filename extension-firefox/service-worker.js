@@ -140,17 +140,15 @@ async function scheduleExpiry(expiresAtMs) {
 
 async function restorePreviousApply(previous) {
   try {
-    if (
-      previous &&
-      typeof previous.expiresAt === "number" &&
-      previous.expiresAt > Date.now() &&
-      typeof previous.sessionKey === "string" &&
-      Array.isArray(previous.websites)
-    ) {
+    if (previous && typeof previous.expiresAt === "number" && previous.expiresAt > Date.now()) {
       await ext.storage.local.set({ [APPLIED_SESSION_KEY]: previous });
       if (await scheduleExpiry(previous.expiresAt)) {
-        await replaceSessionRules(createSessionRules(previous.websites));
-        lastAppliedSession = previous.sessionKey;
+        // Legacy expiry-only records keep their current rules until a
+        // fresh snapshot supplies the fingerprint.
+        if (typeof previous.sessionKey === "string" && Array.isArray(previous.websites)) {
+          await replaceSessionRules(createSessionRules(previous.websites));
+          lastAppliedSession = previous.sessionKey;
+        }
         return;
       }
     }
@@ -173,11 +171,16 @@ async function reconcileExpiry() {
     }
     return;
   }
-  if (
-    applied.expiresAt <= Date.now() ||
-    typeof applied.sessionKey !== "string" ||
-    !Array.isArray(applied.websites)
-  ) {
+  if (applied.expiresAt <= Date.now()) {
+    await clearBlockingRules();
+    await publishInactiveAfterExpiry();
+    return;
+  }
+  if (typeof applied.sessionKey !== "string" || !Array.isArray(applied.websites)) {
+    // Legacy expiry-only record from a previous extension version: keep
+    // the current rules and expiry until a fresh snapshot supplies the
+    // fingerprint (the next poll does this while connected).
+    if (await scheduleExpiry(applied.expiresAt)) return;
     await clearBlockingRules();
     await publishInactiveAfterExpiry();
     return;
