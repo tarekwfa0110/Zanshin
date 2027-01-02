@@ -11,6 +11,7 @@
   --line-soft: #e6dfd0;
   --vermilion: #b23a2a;
   --warning: #9a6b1f;
+  --wash: var(--wash);
   --serif: 'Shippori Mincho', 'Noto Serif JP', Georgia, 'Times New Roman', serif;
   --sans: 'Zen Kaku Gothic New', 'Segoe UI', Arial, sans-serif;
   --ease: cubic-bezier(.22, .68, .22, 1);
@@ -28,6 +29,7 @@
   --line-soft: #2c2820;
   --vermilion: #d95f47;
   --warning: #d9a84e;
+  --wash: rgba(236, 229, 211, .07);
   color-scheme: dark;
 }
 @media (prefers-color-scheme: dark) {
@@ -42,6 +44,7 @@
     --line-soft: #2c2820;
     --vermilion: #d95f47;
     --warning: #d9a84e;
+    --wash: rgba(236, 229, 211, .07);
     color-scheme: dark;
   }
 }
@@ -67,7 +70,7 @@ body::before {
 ::selection { background: var(--vermilion); color: #f8f3e6; }
 a { color: inherit; }
 button, input, select { font: inherit; color: inherit; }
-button { cursor: pointer; }
+button { cursor: pointer; background-color: transparent; }
 button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px solid var(--vermilion); outline-offset: 3px; }
 
 /* ---------- Top ---------- */
@@ -108,7 +111,7 @@ main { animation: rise .6s var(--ease) both; }
 .btn {
   display: inline-flex; align-items: center; justify-content: center; gap: 8px;
   padding: 12px 22px; border: 1px solid var(--ink); border-radius: 2px;
-  background: var(--ink); color: #f6f1e4;
+  background: var(--ink); color: var(--paper);
   font: 500 12px var(--sans); letter-spacing: .1em;
   transition: background-color .3s, border-color .3s, transform .2s, opacity .2s;
 }
@@ -207,7 +210,7 @@ main { animation: rise .6s var(--ease) both; }
 .empty-home {
   max-width: 460px; margin: 0 auto; width: 100%; text-align: center;
   padding: 34px 30px 36px; border: 1px dashed #cfc6b2; border-radius: 3px;
-  background: rgba(250, 247, 238, .5); animation: rise .7s var(--ease) both;
+  background: var(--wash); animation: rise .7s var(--ease) both;
 }
 .empty-home .jp { display: block; font: 600 44px/1 var(--serif); color: var(--vermilion); margin-bottom: 14px; }
 .empty-home h2 { margin: 0 0 8px; font: 600 26px/1.2 var(--serif); }
@@ -261,7 +264,7 @@ main { animation: rise .6s var(--ease) both; }
 .addcard { align-items: center; justify-content: center; gap: 10px; border-style: dashed; border-color: #cfc6b2; background: transparent; color: var(--muted); }
 .addcard span { font: 400 22px/1 var(--serif); }
 .addcard strong { font: 500 11.5px var(--sans); letter-spacing: .1em; }
-.addcard:hover { border-color: var(--vermilion); color: var(--vermilion); background: rgba(250, 247, 238, .55); transform: translateY(-3px); }
+.addcard:hover { border-color: var(--vermilion); color: var(--vermilion); background: var(--wash); transform: translateY(-3px); }
 .scrolls .addcard { min-height: 240px; animation: rise .7s var(--ease) both; animation-delay: .18s; }
 .empty { grid-column: 1 / -1; margin: 4px 0; font: 400 16px var(--serif); color: var(--muted); }
 
@@ -363,7 +366,7 @@ button.chip-button:hover { border-color: var(--vermilion); color: var(--vermilio
   background: transparent; cursor: pointer; text-align: left;
   font: 400 12.5px var(--sans); color: var(--ink);
 }
-.picker-option:hover { border-color: var(--line); background: rgba(255, 253, 247, .65); color: var(--vermilion); }
+.picker-option:hover { border-color: var(--line); background: var(--wash); color: var(--vermilion); }
 .picker-option:disabled { cursor: not-allowed; opacity: .5; }
 .picker-option-text { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
 .picker-option-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -419,7 +422,7 @@ button.chip-button:hover { border-color: var(--vermilion); color: var(--vermilio
 .confirm {
   display: flex; flex-direction: column; align-items: center; gap: 12px;
   padding: 14px 22px; border-top: 1px solid var(--line-soft); border-bottom: 1px solid var(--line-soft);
-  background: rgba(250, 247, 238, .5); font: 400 13px/1.6 var(--sans); color: var(--ink);
+  background: var(--wash); font: 400 13px/1.6 var(--sans); color: var(--ink);
 }
 .confirm-actions { display: flex; justify-content: center; align-items: center; flex-wrap: wrap; gap: 12px 18px; }
 .s-meta { margin: 36px auto 0; padding-top: 16px; border-top: 1px solid var(--line-soft); display: inline-block; min-width: 280px; max-width: 100%; }
@@ -475,6 +478,6 @@ button.chip-button:hover { border-color: var(--vermilion); color: var(--vermilio
   .scroll .reason {
     display: inline-block; align-self: flex-start; margin: 0 0 10px;
     padding: 3px 10px 4px; border: 1px solid var(--line); border-radius: 2px;
-    background: rgba(255, 253, 247, .55); font: 500 10px var(--sans);
+    background: var(--wash); font: 500 10px var(--sans);
     letter-spacing: .12em; text-transform: uppercase; color: var(--muted);
   }

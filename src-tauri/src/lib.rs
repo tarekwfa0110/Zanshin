@@ -2074,7 +2074,10 @@ fn start_session_monitor(app: AppHandle) {
             // captured for their own session already. Capture every confirmed
             // process instance before executable-level deduplication.
             let violation_result = capture_closed_app_violations(&app, &confirmed_exits);
+            // With auto-reopen on, closed apps come back on their own at
+            // session end, so the "you can reopen them" toast is omitted.
             if settings.notify_blocked_apps
+                && !settings.auto_reopen_closed_apps
                 && notified_blocked_apps_session.as_deref() != Some(active.session_id.as_str())
                 && pending_processes
                     .keys()

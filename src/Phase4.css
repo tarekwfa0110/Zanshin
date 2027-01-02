@@ -29,7 +29,7 @@
 .stat-cards { display: grid; grid-template-columns: repeat(4, 1fr); gap: 14px; margin-bottom: 20px; }
 .stat-card {
   padding: 18px 20px; border: 1px solid var(--line); border-radius: 2px;
-  background: rgba(255, 253, 247, .55);
+  background: var(--wash);
 }
 .stat-card small { display: block; margin-bottom: 8px; font: 500 9.5px var(--sans); letter-spacing: .2em; text-transform: uppercase; color: var(--muted); }
 .stat-card b { font: 600 26px/1.1 var(--serif); }
@@ -82,7 +82,7 @@
 }
 .onboarding-row {
   display: flex; align-items: flex-start; justify-content: space-between; gap: 14px;
-  padding: 14px 16px; border: 1px solid var(--line-soft); border-radius: 2px; background: rgba(255, 253, 247, .45);
+  padding: 14px 16px; border: 1px solid var(--line-soft); border-radius: 2px; background: var(--wash);
 }
 .onboarding-row > span { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
 .onboarding-row b { font: 600 14px var(--serif); }
@@ -94,10 +94,10 @@
 .onboarding-register { display: flex; gap: 10px; align-items: center; }
 .onboarding-register input {
   flex: 1; padding: 9px 12px; border: 1px solid var(--line); border-radius: 2px;
-  background: rgba(255, 253, 247, .7); font: 400 12.5px ui-monospace, SFMono-Regular, Menlo, monospace;
+  background: var(--wash); font: 400 12.5px ui-monospace, SFMono-Regular, Menlo, monospace;
 }
 .onboarding-msg { margin-top: 14px; }
-.path-box { display: block; padding: 8px 10px; border: 1px solid var(--line); background: rgba(255, 253, 247, .75); word-break: break-all; }
+.path-box { display: block; padding: 8px 10px; border: 1px solid var(--line); background: var(--wash); word-break: break-all; }
 
 .diag-head { display: flex; align-items: center; justify-content: space-between; gap: 14px; margin-bottom: 12px; }
 .diag-head h2 { margin: 0; }

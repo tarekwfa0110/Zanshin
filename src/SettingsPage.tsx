@@ -259,6 +259,17 @@ export default function SettingsPage({
           iconKind="app"
           disabled={isSaving}
         />
+        <label className="field-row">
+          <span>
+            <b>Reopen closed apps automatically</b>
+            <small>Restore apps Zanshin closed as soon as the session ends.</small>
+          </span>
+          <input
+            type="checkbox"
+            checked={settings.auto_reopen_closed_apps}
+            onChange={(event) => update("auto_reopen_closed_apps", event.target.checked)}
+          />
+        </label>
       </section>
 
       <section className="panel settings-panel" aria-label="Notification settings">
