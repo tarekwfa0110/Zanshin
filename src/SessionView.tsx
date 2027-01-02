@@ -119,19 +119,12 @@ export default function SessionView({
             with the same remaining time.
           </p>
         ) : enforcementSupported ? (
-          enforcementHealthy ? (
-            <p className="s-note">
-              Apps outside this activity’s allowed list are closed until the session ends; you’ll
-              be offered to reopen them afterwards.
-              {activity.allowed_websites.length > 0 &&
-                " Validly signed Chrome and Edge stay open because this activity allows websites."}
-            </p>
-          ) : enforcementError ? (
+          enforcementError ? (
             <p role="alert" className="callout alert s-callout">
               App blocking isn’t running: {enforcementError} The timer continues; apps are not being
               blocked.
             </p>
-          ) : (
+          ) : enforcementHealthy ? null : (
             <p className="s-note">Starting app blocking...</p>
           )
         ) : (
