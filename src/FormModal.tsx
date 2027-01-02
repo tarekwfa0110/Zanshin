@@ -55,7 +55,6 @@ function FormModal({
   const [websiteError, setWebsiteError] = useState<string | null>(null);
   const [includeBookmarks, setIncludeBookmarks] = useState(false);
   const websiteRequest = useRef(0);
-  const websitesLoadedRef = useRef(false);
 
   const loadApps = () => {
     const requestId = ++appRequest.current;
@@ -75,18 +74,15 @@ function FormModal({
 
   const loadWebsites = (bookmarks: boolean) => {
     const requestId = ++websiteRequest.current;
-    // Refreshing (e.g. toggling bookmarks) after the first load keeps the
-    // current list on screen instead of flashing the loading state.
-    if (!websitesLoadedRef.current) setWebsiteLoading(true);
+    // The picker keeps current suggestions visible while reloading, so
+    // always entering the loading state does not flash the list away.
+    setWebsiteLoading(true);
     setWebsiteError(null);
     invoke<WebsiteCandidate[]>("get_website_candidates", {
       includeBookmarks: bookmarks,
     })
       .then((result) => {
-        if (websiteRequest.current === requestId) {
-          websitesLoadedRef.current = true;
-          setWebsiteCandidates(result);
-        }
+        if (websiteRequest.current === requestId) setWebsiteCandidates(result);
       })
       .catch((loadError: unknown) => {
         if (websiteRequest.current === requestId) setWebsiteError(String(loadError));
@@ -121,7 +117,12 @@ function FormModal({
 
   const websitePickerCandidates = useMemo<PickerCandidate[]>(
     () =>
-      websiteCandidates.map((candidate) => ({
+      // Toggling bookmarks off drops retained bookmark rows immediately,
+      // even while the refresh is in flight or fails.
+      (includeBookmarks
+        ? websiteCandidates
+        : websiteCandidates.filter((candidate) => candidate.source !== "bookmark")
+      ).map((candidate) => ({
         value: candidate.domain,
         label: candidate.domain,
         detail: candidate.title,
@@ -129,7 +130,7 @@ function FormModal({
         icon: candidate.icon,
         active: candidate.active,
       })),
-    [websiteCandidates],
+    [websiteCandidates, includeBookmarks],
   );
 
   const handleBookmarksChange = (checked: boolean) => {
