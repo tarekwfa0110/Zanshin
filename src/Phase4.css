@@ -19,7 +19,7 @@
 .field-row input[type="number"],
 .field-row select {
   width: 240px; max-width: 45%; padding: 9px 12px; border: 1px solid var(--line);
-  border-radius: 2px; background: rgba(255, 253, 247, .65); font: 400 13px var(--sans); color: var(--ink);
+  border-radius: 2px; background: var(--sheet); font: 400 13px var(--sans); color: var(--ink);
 }
 .field-row input[type="number"] { width: 90px; }
 .field-row input[type="checkbox"] { width: 18px; height: 18px; accent-color: var(--vermilion); flex: none; }

@@ -1,5 +1,3 @@
-import type { Activity } from "./Activity";
-
 export const CATEGORY_KANJI: Record<string, string> = {
   FOCUS: "専",
   BUILD: "作",

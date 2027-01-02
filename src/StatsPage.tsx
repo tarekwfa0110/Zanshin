@@ -25,13 +25,16 @@ function formatDuration(minutes: number) {
 
 const SESSION_GROUP_ORDER = ["Today", "Yesterday", "Last 7 days", "Last 30 days", "Older"] as const;
 
+function startOfDayMs(ms: number): number {
+  const date = new Date(ms);
+  date.setHours(0, 0, 0, 0);
+  return date.getTime();
+}
+
 function sessionGroupLabel(unixSeconds: number, nowMs: number): string {
-  const dayStart = (ms: number) => {
-    const date = new Date(ms);
-    date.setHours(0, 0, 0, 0);
-    return date.getTime();
-  };
-  const daysAgo = Math.round((dayStart(nowMs) - dayStart(unixSeconds * 1000)) / 86_400_000);
+  const daysAgo = Math.round(
+    (startOfDayMs(nowMs) - startOfDayMs(unixSeconds * 1000)) / 86_400_000,
+  );
   if (daysAgo <= 0) return "Today";
   if (daysAgo === 1) return "Yesterday";
   if (daysAgo <= 7) return "Last 7 days";
@@ -119,8 +122,20 @@ export default function StatsPage() {
     [history],
   );
 
+  // Refresh the day bucket at local midnight so a long-lived page moves
+  // sessions from "Today" to "Yesterday" without a data reload.
+  const [todayStartMs, setTodayStartMs] = useState(() => startOfDayMs(Date.now()));
+  useEffect(() => {
+    const msUntilMidnight = todayStartMs + 86_400_000 - Date.now() + 50;
+    const timer = window.setTimeout(
+      () => setTodayStartMs(startOfDayMs(Date.now())),
+      Math.max(0, msUntilMidnight),
+    );
+    return () => window.clearTimeout(timer);
+  }, [todayStartMs]);
+
   const recentGroups = useMemo(() => {
-    const nowMs = Date.now();
+    const nowMs = todayStartMs;
     const grouped = new Map<string, SessionHistoryEntry[]>();
     for (const entry of recent.slice(0, 30)) {
       const label = sessionGroupLabel(entry.started_at, nowMs);
@@ -132,7 +147,7 @@ export default function StatsPage() {
       label,
       entries: grouped.get(label) ?? [],
     }));
-  }, [recent]);
+  }, [recent, todayStartMs]);
 
   return (
     <main className="library stats-page">

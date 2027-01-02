@@ -389,6 +389,7 @@ export default function SettingsPage({
           <select
             value={settings.theme ?? "system"}
             onChange={(event) => handleThemeChange(event.target.value)}
+            disabled={isSaving}
             aria-label="Theme"
           >
             <option value="system">System</option>
