@@ -4,6 +4,7 @@ import type { Activity } from "./Activity";
 import { formatAppName } from "./appName";
 import Dialog from "./Dialog";
 import { categoryFor } from "./tatami";
+import { canonicalizeWebsites } from "./websitePolicy";
 
 type SessionPrepDialogProps = {
   activity: Activity;
@@ -26,6 +27,7 @@ export default function SessionPrepDialog({
 }: SessionPrepDialogProps) {
   const category = categoryFor(activity.name);
   const retry = Boolean(error);
+  const websitePolicy = canonicalizeWebsites(activity.allowed_websites);
 
   return (
     <Dialog
@@ -83,8 +85,8 @@ export default function SessionPrepDialog({
       <div className="block">
         <small>Allowed websites</small>
         <div className="chips">
-          {activity.allowed_websites.length > 0 ? (
-            activity.allowed_websites.map((website) => (
+          {websitePolicy.websites.length > 0 ? (
+            websitePolicy.websites.map((website) => (
               <button
                 key={website}
                 type="button"
@@ -102,6 +104,14 @@ export default function SessionPrepDialog({
           )}
         </div>
       </div>
+
+      {websitePolicy.omitted > 0 && (
+        <p className="s-note warn">
+          {websitePolicy.omitted} saved website{" "}
+          {websitePolicy.omitted === 1 ? "entry is" : "entries are"} unsupported or beyond the
+          4,000-site limit and will not be enforced.
+        </p>
+      )}
 
       <p className="note">
         {enforcementSupported

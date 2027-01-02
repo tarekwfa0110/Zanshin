@@ -1,4 +1,4 @@
-import { createSessionRules } from "./rules.js";
+import { createSessionRules, normalizeWebsites } from "./rules.js";
 import {
   MAX_TAB_ICON_LENGTH,
   selectOpenTabs,
@@ -77,6 +77,14 @@ async function clearExpirySchedule() {
   await clearExpiryAlarm();
 }
 
+async function replaceSessionRules(rules) {
+  const current = await ext.declarativeNetRequest.getSessionRules();
+  await ext.declarativeNetRequest.updateSessionRules({
+    removeRuleIds: current.map((rule) => rule.id),
+    addRules: rules,
+  });
+}
+
 async function clearBlockingRules() {
   const current = await ext.declarativeNetRequest.getSessionRules();
   if (current.length) {
@@ -132,9 +140,19 @@ async function scheduleExpiry(expiresAtMs) {
 
 async function restorePreviousApply(previous) {
   try {
-    if (previous && typeof previous.expiresAt === "number" && previous.expiresAt > Date.now()) {
+    if (
+      previous &&
+      typeof previous.expiresAt === "number" &&
+      previous.expiresAt > Date.now() &&
+      typeof previous.sessionKey === "string" &&
+      Array.isArray(previous.websites)
+    ) {
       await ext.storage.local.set({ [APPLIED_SESSION_KEY]: previous });
-      if (await scheduleExpiry(previous.expiresAt)) return;
+      if (await scheduleExpiry(previous.expiresAt)) {
+        await replaceSessionRules(createSessionRules(previous.websites));
+        lastAppliedSession = previous.sessionKey;
+        return;
+      }
     }
     await clearBlockingRules();
   } catch {
@@ -155,11 +173,30 @@ async function reconcileExpiry() {
     }
     return;
   }
-  if (applied.expiresAt > Date.now() && (await scheduleExpiry(applied.expiresAt))) {
+  if (
+    applied.expiresAt <= Date.now() ||
+    typeof applied.sessionKey !== "string" ||
+    !Array.isArray(applied.websites)
+  ) {
+    await clearBlockingRules();
+    await publishInactiveAfterExpiry();
     return;
   }
-  await clearBlockingRules();
-  await publishInactiveAfterExpiry();
+
+  try {
+    if (!(await scheduleExpiry(applied.expiresAt))) {
+      await clearBlockingRules();
+      await publishInactiveAfterExpiry();
+      return;
+    }
+    // Reinstall the fingerprint's rules: an interrupted successor apply
+    // must not leave predecessor rules live under the successor deadline.
+    await replaceSessionRules(createSessionRules(applied.websites));
+    lastAppliedSession = applied.sessionKey;
+  } catch (error) {
+    await clearBlockingRules().catch(() => {});
+    throw error;
+  }
 }
 
 async function applySnapshot(snapshot) {
@@ -196,22 +233,20 @@ async function applySnapshot(snapshot) {
     return;
   }
 
-  const sessionKey = `${snapshot.session_id}:${snapshot.ends_at}:${(snapshot.allowed_websites || []).join(",")}`;
+  const websites = normalizeWebsites(snapshot.allowed_websites || []);
+  const sessionKey = `${snapshot.session_id}:${snapshot.ends_at}:${websites.join(",")}`;
   if (sessionKey !== lastAppliedSession) {
-    const rules = createSessionRules(snapshot.allowed_websites || []);
+    const rules = createSessionRules(websites);
+    const appliedSession = { expiresAt, sessionKey, websites };
     const previousApplied = await getAppliedSession();
     try {
-      await ext.storage.local.set({ [APPLIED_SESSION_KEY]: { expiresAt } });
+      await ext.storage.local.set({ [APPLIED_SESSION_KEY]: appliedSession });
       if (!(await scheduleExpiry(expiresAt))) {
         await clearBlockingRules();
         await publishInactiveAfterExpiry();
         return;
       }
-      const current = await ext.declarativeNetRequest.getSessionRules();
-      await ext.declarativeNetRequest.updateSessionRules({
-        removeRuleIds: current.map((rule) => rule.id),
-        addRules: rules,
-      });
+      await replaceSessionRules(rules);
       lastAppliedSession = sessionKey;
     } catch (error) {
       await restorePreviousApply(previousApplied);
@@ -225,7 +260,7 @@ async function applySnapshot(snapshot) {
     active: true,
     sessionId: snapshot.session_id,
     endsAt: snapshot.ends_at,
-    allowedWebsites: (snapshot.allowed_websites || []).map((domain) => domain.toLowerCase()),
+    allowedWebsites: websites,
   });
 }
 

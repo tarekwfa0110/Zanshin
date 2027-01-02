@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createSessionRules, normalizeDomain } from "../rules.js";
+import { createSessionRules, normalizeDomain, normalizeWebsites } from "../rules.js";
 
 test("normalizes a URL to its hostname", () => {
   assert.equal(normalizeDomain(" HTTPS://Docs.Rust-Lang.org/book/ "), "docs.rust-lang.org");
@@ -40,6 +40,15 @@ test("an empty allowlist blocks HTTP and HTTPS without adding exceptions", () =>
   assert.equal(rules[1].condition.urlFilter, "|https://");
   assert.ok(rules[0].condition.resourceTypes.includes("main_frame"));
   assert.ok(rules[1].condition.resourceTypes.includes("sub_frame"));
+});
+
+test("normalizeWebsites canonicalizes and dedupes for the session fingerprint", () => {
+  assert.deepEqual(
+    normalizeWebsites(["Example.COM", "https://docs.example.com/path", "example.com"]),
+    ["example.com", "docs.example.com"],
+  );
+  assert.throws(() => normalizeWebsites("example.com"));
+  assert.throws(() => normalizeWebsites(Array.from({ length: 4001 }, (_, i) => `site${i}.example`)));
 });
 
 test("refuses more than the session rule budget", () => {

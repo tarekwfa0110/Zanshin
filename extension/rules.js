@@ -53,12 +53,17 @@ const BLOCKED_RESOURCE_TYPES = [
   "xmlhttprequest", "ping", "csp_report", "media", "websocket", "other",
 ];
 
-export function createSessionRules(websites) {
+export function normalizeWebsites(websites) {
   if (!Array.isArray(websites)) throw new Error("Allowed websites must be a list.");
   const domains = [...new Set(websites.map(normalizeDomain))];
   if (domains.length > 4000) {
     throw new Error("This session has too many allowed websites (maximum 4,000).");
   }
+  return domains;
+}
+
+export function createSessionRules(websites) {
+  const domains = normalizeWebsites(websites);
 
   const rules = [
     {

@@ -5,6 +5,7 @@ import { formatAppName } from "./appName";
 import { CandidateIcon } from "./CandidatePicker";
 import Dialog from "./Dialog";
 import { categoryFor } from "./tatami";
+import { canonicalizeWebsites } from "./websitePolicy";
 import type { CandidateIconMaps } from "./useCandidateIcons";
 
 type ActivityDetailDialogProps = {
@@ -31,6 +32,7 @@ export default function ActivityDetailDialog({
   iconMaps,
 }: ActivityDetailDialogProps) {
   const category = categoryFor(activity.name);
+  const websitePolicy = canonicalizeWebsites(activity.allowed_websites);
 
   return (
     <Dialog
@@ -81,8 +83,8 @@ export default function ActivityDetailDialog({
       <div className="block">
         <small>Allowed websites</small>
         <div className="chips">
-          {activity.allowed_websites.length > 0 ? (
-            activity.allowed_websites.map((website) => (
+          {websitePolicy.websites.length > 0 ? (
+            websitePolicy.websites.map((website) => (
               <button
                 key={website}
                 type="button"
